@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""CommandOS Nexus worker v2: fixed typed jobs, local ledger and dashboard.
+No dependencies beyond Python 3 on Linux. Public replies contain only job status.
+"""
+import datetime as dt
+import fcntl
+import html
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path.home() / "commandos"
+TITLE = "CommandOS: task v2"
+MARKER = "<!-- commandos-task-v2 -->"
+JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh"}
+
+def stamp():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def health():
+    mem = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, value = line.split(":", 1)
+        if key in ("MemTotal", "MemAvailable"):
+            mem[key] = int(value.split()[0]) * 1024
+    disk = shutil.disk_usage("/")
+    return {"architecture": platform.machine(), "cpus": os.cpu_count(),
+            "memory_total": mem["MemTotal"], "memory_available": mem["MemAvailable"],
+            "disk_total": disk.total, "disk_free": disk.free,
+            "uptime_seconds": int(float(Path("/proc/uptime").read_text().split()[0])),
+            "load_1m": os.getloadavg()[0]}
+
+def atomic_write(path, content):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+def job_type(issue, author_id, now):
+    if ("pull_request" in issue or issue.get("title") != TITLE or
+            issue.get("state") != "open" or
+            issue.get("user", {}).get("id") != author_id):
+        return None
+    try:
+        raw = issue.get("body") or ""
+        if len(raw) > 200:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or set(data) != {"job", "version"}:
+            return None
+        if type(data["version"]) is not int or data["version"] != 2:
+            return None
+        if not isinstance(data["job"], str) or data["job"] not in JOBS:
+            return None
+        created = dt.datetime.fromisoformat(issue["created_at"].replace("Z", "+00:00"))
+        if not dt.timedelta(0) <= now - created <= dt.timedelta(hours=24):
+            return None
+        if type(issue["id"]) is not int or type(issue["number"]) is not int:
+            return None
+        return data["job"]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+class GitHub:
+    def __init__(self, token, state):
+        self.token = token
+        self.state = state
+        self.opener = urllib.request.build_opener(NoRedirect())
+        self.remaining = None
+    def call(self, path, method="GET", payload=None):
+        if not path.startswith("/") or path.startswith("//"):
+            raise ValueError("Invalid API path")
+        req = urllib.request.Request("https://api.github.com" + path,
+            method=method, data=None if payload is None else json.dumps(payload).encode(),
+            headers={"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json", "User-Agent": "CommandOS-Nexus/2",
+                     "X-GitHub-Api-Version": "2022-11-28"})
+        try:
+            with self.opener.open(req, timeout=15) as response:
+                self.remaining = response.headers.get("X-RateLimit-Remaining")
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                delay = 300
+                try:
+                    delay = max(delay, int(exc.headers.get("Retry-After", "0")))
+                    if exc.headers.get("X-RateLimit-Remaining") == "0":
+                        delay = max(delay, int(exc.headers["X-RateLimit-Reset"]) - int(time.time()) + 5)
+                except (ValueError, KeyError, TypeError):
+                    pass
+                atomic_write(self.state / "backoff", str(time.time() + delay))
+            raise
+
+def execute(kind, api, base):
+    if kind in ("healthcheck", "dashboard-refresh"):
+        return health()
+    if kind == "inventory":
+        return {"health": health(), "python": platform.python_version(),
+                "system": platform.system(), "release": platform.release(),
+                "tools": {name: bool(shutil.which(name)) for name in
+                          ("git", "docker", "oci", "aws", "gcloud", "az", "tofu", "ansible")}}
+    if kind == "connectivity":
+        meta = api.call(base)
+        return {"github_api": bool(meta.get("id"))}
+    raise ValueError("Unknown job")
+
+def dashboard(db, state, status, remaining=None):
+    counts = dict(db.execute("SELECT status, count(*) FROM task_results GROUP BY status"))
+    recent = [dict(zip(("number", "job", "status", "finished", "reported"), row))
+              for row in db.execute("SELECT number, kind, status, finished, reported FROM task_results ORDER BY finished DESC LIMIT 20")]
+    snapshot = {"version": 2, "updated_at": stamp(), "worker_status": status,
+                "github_rate_remaining": remaining, "capacity": health(), "counts": counts,
+                "recent_jobs": recent, "supported_jobs": sorted(JOBS)}
+    atomic_write(state / "status.json", json.dumps(snapshot, indent=2))
+    h = snapshot["capacity"]
+    gib = lambda n: f"{n / 2**30:.1f} GiB"
+    metrics = [("CPU", h["cpus"]), ("Memory available", gib(h["memory_available"])),
+               ("Disk free", gib(h["disk_free"])), ("Worker", status),
+               ("Completed jobs", counts.get("passed", 0)), ("Failed jobs", counts.get("failed", 0))]
+    esc = lambda x: html.escape(str(x))
+    cards = "".join(f"<section><small>{esc(k)}</small><strong>{esc(v)}</strong></section>" for k,v in metrics)
+    rows = "".join("<tr>" + "".join(f"<td>{esc(j[k])}</td>" for k in ("number","job","status","finished","reported")) + "</tr>" for j in recent)
+    page = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CommandOS HQ</title><style>body{font:15px system-ui;background:#111827;color:#e5e7eb;margin:32px auto;max-width:1100px;padding:0 18px}
+h1{font-size:32px;margin-bottom:4px}small,p{color:#aab6c7}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:24px 0}section{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:18px}strong{display:block;font-size:22px;margin-top:10px}table{border-collapse:collapse;width:100%}td,th{padding:10px;text-align:left;border-bottom:1px solid #374151}article{overflow-x:auto}</style>
+<h1>CommandOS HQ</h1><p>Local worker snapshot · """ + esc(snapshot["updated_at"]) + "</p><main>" + cards + "</main><h2>Recent execution jobs</h2><article><table><thead><tr><th>Job #</th><th>Type</th><th>Result</th><th>Finished UTC</th><th>Reported</th></tr></thead><tbody>" + rows + "</tbody></table></article><p>Local data only. Snapshot freshness must be checked before interpreting status.</p></html>"
+    atomic_write(state / "index.html", page)
+
+def run(db, state):
+    cfg = json.loads((ROOT / "config" / "bridge.json").read_text())
+    repo = cfg["repo"]
+    author = int(cfg["author_id"])
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError("Invalid repo")
+    backoff = state / "backoff"
+    if backoff.exists() and float(backoff.read_text()) > time.time():
+        dashboard(db, state, "rate-limit backoff")
+        return
+    token = (ROOT / "config" / "github-bridge.token").read_text().strip()
+    if not token:
+        raise ValueError("Missing token")
+    api = GitHub(token, state)
+    base = "/repos/" + repo
+    meta = api.call(base)
+    if meta.get("full_name", "").lower() != repo.lower() or meta.get("private") not in (True, False):
+        raise ValueError("Repository mismatch")
+    actor = api.call("/user")
+    if actor.get("id") != author:
+        raise ValueError("Credential identity mismatch")
+    query = urllib.parse.urlencode({"state": "open", "creator": actor["login"],
+                                   "sort": "created", "direction": "desc", "per_page": 100})
+    for page in range(1, 6):
+        issues = api.call(base + "/issues?" + query + "&page=" + str(page))
+        for issue in issues:
+            kind = job_type(issue, author, dt.datetime.now(dt.timezone.utc))
+            if kind is None:
+                continue
+            number = issue["number"]
+            key = str(meta["id"]) + ":" + str(issue["id"])
+            row = db.execute("SELECT kind,status FROM task_results WHERE id=?", (key,)).fetchone()
+            if row is None:
+                try:
+                    result = execute(kind, api, base)
+                    status = "passed"
+                except Exception as exc:
+                    result = {"error_type": type(exc).__name__}
+                    status = "failed"
+                db.execute("INSERT INTO task_results VALUES (?,?,?,?,?,?,0)",
+                           (key, number, kind, status, stamp(), json.dumps(result)))
+                db.commit()
+            else:
+                if row[0] != kind:
+                    continue
+                status = row[1]
+            reply = MARKER + "\nTask: " + kind + "\nResult: " + status
+            found = False
+            for p in range(1, 11):
+                comments = api.call(base + f"/issues/{number}/comments?per_page=100&page={p}")
+                if any(c.get("user", {}).get("id") == author and c.get("body") == reply for c in comments):
+                    found = True
+                    break
+                if len(comments) < 100:
+                    break
+            else:
+                raise RuntimeError("Comment pagination limit")
+            if not found:
+                api.call(base + f"/issues/{number}/comments", "POST", {"body": reply})
+            api.call(base + f"/issues/{number}", "PATCH",
+                     {"state": "closed", "state_reason": "completed" if status == "passed" else "not_planned"})
+            db.execute("UPDATE task_results SET reported=1 WHERE id=?", (key,))
+            db.commit()
+            print(f"Job #{number}: {kind}: {status}", flush=True)
+            dashboard(db, state, "online", api.remaining)
+            return
+        if len(issues) < 100:
+            break
+    dashboard(db, state, "online", api.remaining)
+
+def main():
+    os.umask(0o077)
+    state = ROOT / "state"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with sqlite3.connect(state / "worker.sqlite3") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS task_results (id TEXT PRIMARY KEY, number INTEGER, kind TEXT, status TEXT, finished TEXT, result TEXT, reported INTEGER)")
+            try:
+                run(db, state)
+            except Exception as exc:
+                dashboard(db, state, "error: " + type(exc).__name__)
+                print("Worker error: " + type(exc).__name__, file=sys.stderr)
+                raise SystemExit(1) from None
+
+if __name__ == "__main__":
+    main()
