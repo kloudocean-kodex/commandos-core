@@ -11,6 +11,7 @@ import platform
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -21,7 +22,7 @@ from pathlib import Path
 ROOT = Path.home() / "commandos"
 TITLE = "CommandOS: task v2"
 MARKER = "<!-- commandos-task-v2 -->"
-JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh"}
+JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery"}
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -111,6 +112,19 @@ def execute(kind, api, base):
                 "system": platform.system(), "release": platform.release(),
                 "tools": {name: bool(shutil.which(name)) for name in
                           ("git", "docker", "oci", "aws", "gcloud", "az", "tofu", "ansible")}}
+    if kind == "oci-discovery":
+        python = ROOT / "venvs" / "oci" / "bin" / "python"
+        adapter = ROOT / "runtime" / "oci_discovery.py"
+        proc = subprocess.run([str(python), str(adapter)], capture_output=True,
+                              text=True, timeout=150, check=True)
+        result = json.loads(proc.stdout)
+        checks = result.get("checks", {})
+        required = {"compartments", "region_subscriptions", "current_compartment_instances",
+                    "limit_services", "limits:compute", "limits:block-storage", "limits:object-storage"}
+        if (result.get("provider") != "oci" or not result.get("local_report_written") or
+                not required.issubset(checks) or any(v.get("status") != "passed" for v in checks.values())):
+            raise RuntimeError("OCI discovery incomplete")
+        return {"provider": "oci", "checks": checks, "local_report_written": True}
     if kind == "connectivity":
         meta = api.call(base)
         return {"github_api": bool(meta.get("id"))}

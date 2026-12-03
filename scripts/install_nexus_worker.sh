@@ -5,12 +5,13 @@ root="$HOME/commandos"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 test -s "$root/config/bridge.json"
 test -s "$root/config/github-bridge.token"
-python3 -m py_compile "$repo/scripts/nexus_worker.py"
+python3 -m py_compile "$repo/scripts/nexus_worker.py" "$repo/scripts/oci_discovery.py"
 python3 -m unittest discover -s "$repo/tests" -v
 install -d -m 700 "$root/runtime" "$root/state" "$HOME/.config/systemd/user"
 # Pause any prior timer before replacing the installed, reviewed worker.
 systemctl --user stop commandos-nexus.timer commandos-nexus.service 2>/dev/null || true
 install -m 700 "$repo/scripts/nexus_worker.py" "$root/runtime/nexus_worker.py"
+install -m 700 "$repo/scripts/oci_discovery.py" "$root/runtime/oci_discovery.py"
 git -C "$repo" rev-parse HEAD > "$root/runtime/installed-commit"
 cat > "$HOME/.config/systemd/user/commandos-nexus.service" <<'EOF'
 [Unit]
@@ -19,7 +20,7 @@ Description=CommandOS Nexus execution worker
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 %h/commandos/runtime/nexus_worker.py
-TimeoutStartSec=120
+TimeoutStartSec=240
 UMask=0077
 NoNewPrivileges=yes
 EOF

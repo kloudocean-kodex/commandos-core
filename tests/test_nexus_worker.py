@@ -2,6 +2,8 @@ import datetime as dt
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
+import subprocess
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -29,6 +31,23 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(w.job_type(issue, 7, self.now))
     def test_pull_request(self):
         self.assertIsNone(w.job_type(dict(self.issue, pull_request={}), 7, self.now))
+    def test_oci_discovery(self):
+        names = ("compartments", "region_subscriptions", "current_compartment_instances",
+                 "limit_services", "limits:compute", "limits:block-storage", "limits:object-storage")
+        payload = {"provider": "oci", "local_report_written": True,
+                   "checks": {n: {"status": "passed"} for n in names}}
+        with patch.object(w.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(payload), "")) as run:
+            self.assertEqual(w.execute("oci-discovery", None, ""), payload)
+            self.assertEqual(run.call_args.kwargs["timeout"], 150)
+            self.assertTrue(run.call_args.kwargs["check"])
+        del payload["checks"]["limits:compute"]
+        with patch.object(w.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(payload), "")):
+            with self.assertRaises(RuntimeError):
+                w.execute("oci-discovery", None, "")
+    def test_oci_discovery_failed(self):
+        with patch.object(w.subprocess, "run", side_effect=subprocess.CalledProcessError(1, [])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                w.execute("oci-discovery", None, "")
     def test_atomic_write(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)/"status.json"

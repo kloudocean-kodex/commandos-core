@@ -22,7 +22,7 @@ Create an issue titled exactly `CommandOS: task v2` in the enrolled execution re
 ```json
 {"job":"healthcheck","version":2}
 ```
-Supported jobs: healthcheck, connectivity, inventory, dashboard-refresh. The worker verifies the configured account identity and exact schema. It publishes only the operation and pass/fail status; detailed results remain in ~/commandos/state/worker.sqlite3. Local status.json and index.html are refreshed per poll. The current worker is not an arbitrary shell or an automatic source-code updater. Jobs expire after 24 hours. One worker per enrolled queue is supported in v2.
+Supported jobs: healthcheck, connectivity, inventory, dashboard-refresh, oci-discovery. OCI discovery requires the OCI SDK installed in ~/commandos/venvs/oci and instance-principal IAM permissions. It runs the installed adapter with a bounded timeout and requires all seven discovery checks to pass. Detailed cloud inventory stays in ~/commandos/state/providers/oci-discovery.json; public issues receive only task status. The worker verifies the configured account identity and exact schema. It publishes only the operation and pass/fail status; detailed results remain in ~/commandos/state/worker.sqlite3. Local status.json and index.html are refreshed per poll. The current worker is not an arbitrary shell or an automatic source-code updater. Jobs expire after 24 hours. One worker per enrolled queue is supported in v2.
 
 ## Principles
 
