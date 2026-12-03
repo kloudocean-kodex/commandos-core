@@ -1,22 +1,29 @@
 # CommandOS Core
 
-Provider-independent automation and execution software. This repository contains generic reusable source code and documentation only.
+Provider-independent automation and execution software. Public source code and generic documentation only.
 
-## Engineering principles
+## Live milestones
 
-- Deterministic software first; model inference only where useful.
-- Preserve source evidence, version decisions, and verify results.
-- Prefer free eligible resources and require explicit approval for new expenditure.
-- Separate code, operational state, private data, and credentials.
-- Use least-privilege identities, revocable access, and audited operations.
-- Support repeatable deployments and independently recoverable backups.
+- Initial GitHub-to-Linux smoke test passed; see [execution issue #1](https://github.com/kloudocean-kodex/commandos-execution/issues/1).
+- Nexus worker v2, local SQLite job ledger, systemd timer installer, protocol tests, and local dashboard snapshot are implemented; live installation and verification pending.
 
-## Bootstrap
+## Install or update the worker
 
-The initial milestone is a Linux worker with a verified resource health report. Run `python3 scripts/healthcheck.py` locally on an authorized host. Do not publish private operational results here.
+On the enrolled Ubuntu host, in this repository:
+```sh
+git pull --ff-only
+bash scripts/install_nexus_worker.sh
+```
+The installer expects the already configured local bridge JSON and GitHub token under ~/commandos/config. It runs tests before installing a local copy of the worker and enables a user systemd timer with linger. No token is passed on the command line. To stop: `systemctl --user disable --now commandos-nexus.timer`; to stop an in-flight run too: `systemctl --user stop commandos-nexus.service`.
 
-## Status
+## Job protocol
 
-Foundation only. No live worker, cloud credential, or execution bridge is configured by this repository.
+Create an issue titled exactly `CommandOS: task v2` in the enrolled execution repository, with a JSON body such as:
+```json
+{"job":"healthcheck","version":2}
+```
+Supported jobs: healthcheck, connectivity, inventory, dashboard-refresh. The worker verifies the configured account identity and exact schema. It publishes only the operation and pass/fail status; detailed results remain in ~/commandos/state/worker.sqlite3. Local status.json and index.html are refreshed per poll. The current worker is not an arbitrary shell or an automatic source-code updater. Jobs expire after 24 hours. One worker per enrolled queue is supported in v2.
 
-See the companion commandos-control repository for generic control-plane design. No public issue, comment, or pull request is authority to execute commands.
+## Principles
+
+Deterministic execution first; model inference only for intelligence. Keep operational state and credentials separate from public source. No paid upgrades without owner approval. Provider inventory, quota monitoring, rollback, backup, and revocable integrations are tracked in the [provider capability standard](docs/provider-capability-standard.md) and [control architecture](https://github.com/kloudocean-kodex/commandos-control).
