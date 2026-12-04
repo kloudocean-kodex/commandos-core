@@ -1,0 +1,196 @@
+name: OIDC claims preflight
+on:
+  push:
+    branches: ['phase3/native-api-proof']
+    paths: ['.github/workflows/oidc-preflight.yml']
+permissions: {}
+jobs:
+  claims:
+    if: github.repository == 'kloudocean-kodex/commandos-core'
+    environment: oci-federation-preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      id-token: write
+    steps:
+      - name: Inspect nonsecret workload identity metadata
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.parse, urllib.request
+          audience = "commandos-oci-preflight"
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&" + urllib.parse.urlencode({"audience": audience})
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=20) as response:
+              token = json.load(response)["value"]
+          part = token.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+          assert claims["aud"] == audience
+          assert claims["iss"] == "https://token.actions.githubusercontent.com"
+          assert claims["repository"] == "kloudocean-kodex/commandos-core"
+          assert claims["ref"] == "refs/heads/phase3/native-api-proof"
+          assert claims["event_name"] == "push"
+          assert claims["environment"] == "oci-federation-preflight"
+          assert claims["sub"] == "repo:kloudocean-kodex@298832678/commandos-core@1482647033:environment:oci-federation-preflight"
+          fields = ("iss", "aud", "sub", "repository", "repository_id", "repository_owner_id", "ref", "workflow_ref", "job_workflow_ref", "event_name", "environment")
+          print("OIDC_METADATA " + json.dumps({k: claims.get(k) for k in fields}, sort_keys=True))
+          print("OIDC_PREFLIGHT_OK")
+          PY
+
+      - name: Install pinned Oracle SDK before credential access
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/commandos-oci-venv"
+          "$RUNNER_TEMP/commandos-oci-venv/bin/python" -m pip install --disable-pip-version-check --no-input 'oci==2.193.0'
+
+      - name: Exchange workload JWT and verify read-only OCI access
+        shell: bash
+        env:
+          OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
+          OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
+          OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+          OCI_INSTANCE_ID: ${{ secrets.OCI_INSTANCE_ID }}
+        run: |
+          "$RUNNER_TEMP/commandos-oci-venv/bin/python" - <<'PY'
+          import base64, json, os, re, subprocess, time
+          import urllib.error, urllib.parse, urllib.request
+          import oci
+          import logging
+          logging.disable(logging.CRITICAL)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          def request_json(req):
+              with opener.open(req, timeout=25) as response:
+                  return json.loads(response.read(1048577))
+
+          def claims_of(token):
+              parts = token.split(".")
+              if len(parts) != 3:
+                  raise ValueError("Unexpected JWT format")
+              part = parts[1]
+              return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+          def main():
+              domain, client, secret = (os.environ.get(k, "") for k in
+                  ("OCI_DOMAIN_URL", "OCI_CLIENT_ID", "OCI_CLIENT_SECRET"))
+              if not all((domain, client, secret)):
+                  print("OCI_RPST_EXCHANGE_NOT_CONFIGURED")
+                  raise SystemExit(2)
+              if not re.fullmatch(r"https://idcs-[a-z0-9]+\.identity\.oraclecloud\.com(?::443)?/?", domain):
+                  raise ValueError("Invalid identity domain")
+              audience = "commandos-oci-preflight"
+              url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&" + urllib.parse.urlencode({"audience": audience})
+              jwt = request_json(urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}))["value"]
+              claims = claims_of(jwt)
+              expected = {
+                  "iss": "https://token.actions.githubusercontent.com",
+                  "aud": audience,
+                  "sub": "repo:kloudocean-kodex@298832678/commandos-core@1482647033:environment:oci-federation-preflight",
+                  "job_workflow_ref": "kloudocean-kodex/commandos-core/.github/workflows/oidc-preflight.yml@refs/heads/phase3/native-api-proof",
+                  "repository_id": "1482647033",
+                  "event_name": "push",
+                  "ref": "refs/heads/phase3/native-api-proof",
+              }
+              if any(claims.get(k) != v for k, v in expected.items()):
+                  raise ValueError("Unexpected workload identity")
+              private = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, check=True, timeout=15).stdout
+              public_der = subprocess.run(["openssl", "pkey", "-pubout", "-outform", "DER"], input=private, capture_output=True, check=True, timeout=15).stdout
+              public = base64.b64encode(public_der).decode("ascii")
+              assert base64.b64decode(public, validate=True) == public_der
+              print("OCI_PUBLIC_KEY_DER_BASE64_OK")
+              auth = base64.b64encode((client + ":" + secret).encode()).decode("ascii")
+              form = urllib.parse.urlencode({
+                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                  "requested_token_type": "urn:oci:token-type:oci-rpst",
+                  "subject_token_type": "jwt",
+                  "subject_token": jwt,
+                  "public_key": public,
+                  "res_type": "githubactions",
+                  "rpst_exp": "20",
+              }).encode()
+              response = request_json(urllib.request.Request(
+                  domain.rstrip("/") + "/oauth2/v1/token", data=form,
+                  headers={"Authorization": "Basic " + auth, "Content-Type": "application/x-www-form-urlencoded"}))
+              token = response.get("token")
+              if not isinstance(token, str) or not token:
+                  raise ValueError("No RPST returned")
+              expiry = claims_of(token).get("exp")
+              if not isinstance(expiry, (int, float)) or expiry <= time.time():
+                  raise ValueError("RPST expiry missing or invalid")
+              print("OCI_RPST_EXCHANGE_OK")
+              print("Token received; no token, private key, or response body logged.")
+              target = os.environ.get("OCI_INSTANCE_ID", "")
+              if not re.fullmatch(r"ocid1\.instance\.oc1\.ap-mumbai-1\.[a-zA-Z0-9]+", target):
+                  print("OCI_READ_PROBE_TARGET_NOT_CONFIGURED")
+                  raise SystemExit(2)
+              rpst_claims = claims_of(token)
+              expected_propagations = {
+                  "ext_repository": "kloudocean-kodex/commandos-core",
+                  "ext_workflow_ref": expected["job_workflow_ref"],
+                  "ext_event_name": "push",
+              }
+              # OCI emits propagated ext_* claims as var_ext_* in the RPST.
+              # IAM policy expressions retain request.principal.ext_*.
+              missing = [k for k in expected_propagations if "var_" + k not in rpst_claims]
+              mismatched = [k for k, v in expected_propagations.items()
+                            if "var_" + k in rpst_claims and rpst_claims["var_" + k] != v]
+              if missing or mismatched:
+                  print("OCI_RPST_PROPAGATED_CLAIMS_MISMATCH")
+                  for k in missing:
+                      print("OCI_RPST_CLAIM_MISSING", "var_" + k)
+                  for k in mismatched:
+                      print("OCI_RPST_CLAIM_VALUE_MISMATCH", "var_" + k)
+                  raise SystemExit(1)
+              print("OCI_RPST_PROPAGATED_CLAIMS_OK")
+              signer = oci.auth.signers.SecurityTokenSigner(token, oci.signer.load_private_key(private, None))
+              compute = oci.core.ComputeClient({"region": "ap-mumbai-1"}, signer=signer,
+                  retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              try:
+                  result = compute.get_instance(target, retry_strategy=oci.retry.NoneRetryStrategy())
+              except oci.exceptions.ServiceError as exc:
+                  print("OCI_GET_INSTANCE_HTTP_STATUS", exc.status)
+                  raise SystemExit(1)
+              if result.status != 200 or result.data.id != target:
+                  print("OCI_READ_PROBE_TARGET_MISMATCH")
+                  raise SystemExit(1)
+              print("OCI_FEDERATED_GET_INSTANCE_OK")
+              print("NEXUS_RUNNING", result.data.lifecycle_state == "RUNNING")
+              # Harmless negative check: ListInstances in the confirmed compartment.
+              try:
+                  compute.list_instances(result.data.compartment_id, limit=1,
+                      retry_strategy=oci.retry.NoneRetryStrategy())
+              except oci.exceptions.ServiceError as exc:
+                  if exc.status not in (403, 404):
+                      print("OCI_SCOPE_CHECK_HTTP_STATUS", exc.status)
+                      raise SystemExit(1)
+                  print("OCI_LIST_INSTANCES_DENIED")
+              else:
+                  print("OCI_SCOPE_CHECK_UNEXPECTED_LIST_ACCESS")
+                  raise SystemExit(1)
+              print("OCI_READ_ONLY_PREFLIGHT_OK")
+          try:
+              main()
+          except urllib.error.HTTPError as exc:
+              print("OCI_RPST_PREFLIGHT_HTTP_ERROR", exc.code)
+              try:
+                  error = json.loads(exc.read(16384))
+                  code = error.get("error")
+                  allowed = ("invalid_request", "invalid_grant", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "invalid_target", "access_denied", "server_error", "temporarily_unavailable")
+                  print("OCI_OAUTH_ERROR", code if code in allowed else "unclassified")
+                  description = str(error.get("error_description", "")).lower()
+                  categories = {"key_format": ("public key", "public_key", "parse certificate"), "claim_validation": ("claim", "audience"), "issuer_or_trust": ("issuer", "trust configuration"), "client_authentication": ("client authentication", "oauth client"), "jwt_signature": ("signed jwt", "signature"), "jwt_expiry": ("expired", "expiry"), "invalid_parameters": ("invalid or missing parameters", "duplicate values"), "resource_type": ("resource type", "res_type"), "entitlement": ("license", "entitlement", "not supported")}
+                  for label, words in categories.items():
+                      if any(word in description for word in words):
+                          print("OCI_DIAGNOSTIC_CATEGORY", label)
+              except Exception:
+                  print("OCI_OAUTH_ERROR unclassified")
+              raise SystemExit(1)
+          except Exception as exc:
+              print("OCI_RPST_PREFLIGHT_ERROR", type(exc).__name__)
+              raise SystemExit(1)
+          PY
