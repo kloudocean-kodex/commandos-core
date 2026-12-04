@@ -36,3 +36,88 @@ jobs:
           print("OIDC_METADATA " + json.dumps({k: claims.get(k) for k in fields}, sort_keys=True))
           print("OIDC_PREFLIGHT_OK")
           PY
+
+      - name: Exchange workload JWT for temporary OCI RPST
+        shell: bash
+        env:
+          OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
+          OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
+          OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re, subprocess, time
+          import urllib.error, urllib.parse, urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          def request_json(req):
+              with opener.open(req, timeout=25) as response:
+                  return json.loads(response.read(1048577))
+
+          def claims_of(token):
+              parts = token.split(".")
+              if len(parts) != 3:
+                  raise ValueError("Unexpected JWT format")
+              part = parts[1]
+              return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+          def main():
+              domain, client, secret = (os.environ.get(k, "") for k in
+                  ("OCI_DOMAIN_URL", "OCI_CLIENT_ID", "OCI_CLIENT_SECRET"))
+              if not all((domain, client, secret)):
+                  print("OCI_RPST_EXCHANGE_NOT_CONFIGURED")
+                  raise SystemExit(2)
+              if not re.fullmatch(r"https://idcs-[a-z0-9]+\.identity\.oraclecloud\.com(?::443)?/?", domain):
+                  raise ValueError("Invalid identity domain")
+              audience = "commandos-oci-preflight"
+              url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&" + urllib.parse.urlencode({"audience": audience})
+              jwt = request_json(urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}))["value"]
+              claims = claims_of(jwt)
+              expected = {
+                  "iss": "https://token.actions.githubusercontent.com",
+                  "aud": audience,
+                  "sub": "repo:kloudocean-kodex@298832678/commandos-core@1482647033:environment:oci-federation-preflight",
+                  "job_workflow_ref": "kloudocean-kodex/commandos-core/.github/workflows/oidc-preflight.yml@refs/heads/phase3/native-api-proof",
+                  "repository_id": "1482647033",
+                  "event_name": "push",
+                  "ref": "refs/heads/phase3/native-api-proof",
+              }
+              if any(claims.get(k) != v for k, v in expected.items()):
+                  raise ValueError("Unexpected workload identity")
+              private = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, check=True, timeout=15).stdout
+              public = subprocess.run(["openssl", "pkey", "-pubout"], input=private, capture_output=True, check=True, timeout=15).stdout.decode("ascii")
+              auth = base64.b64encode((client + ":" + secret).encode()).decode("ascii")
+              form = urllib.parse.urlencode({
+                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                  "requested_token_type": "urn:oci:token-type:oci-rpst",
+                  "subject_token_type": "jwt",
+                  "subject_token": jwt,
+                  "public_key": public,
+                  "res_type": "githubactions",
+                  "rpst_exp": "20",
+              }).encode()
+              response = request_json(urllib.request.Request(
+                  domain.rstrip("/") + "/oauth2/v1/token", data=form,
+                  headers={"Authorization": "Basic " + auth, "Content-Type": "application/x-www-form-urlencoded"}))
+              token = response.get("token")
+              if not isinstance(token, str) or not token:
+                  raise ValueError("No RPST returned")
+              expiry = claims_of(token).get("exp")
+              if not isinstance(expiry, (int, float)) or expiry <= time.time():
+                  raise ValueError("RPST expiry missing or invalid")
+              print("OCI_RPST_EXCHANGE_OK")
+              print("Token received; no token, private key, or response body logged.")
+              print("No OCI resource API invoked.")
+          try:
+              main()
+          except urllib.error.HTTPError as exc:
+              print("OCI_RPST_PREFLIGHT_HTTP_ERROR", exc.code)
+              raise SystemExit(1)
+          except Exception as exc:
+              print("OCI_RPST_PREFLIGHT_ERROR", type(exc).__name__)
+              raise SystemExit(1)
+          PY
