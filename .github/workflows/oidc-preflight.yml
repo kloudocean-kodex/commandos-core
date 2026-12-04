@@ -7,6 +7,7 @@ permissions: {}
 jobs:
   claims:
     if: github.repository == 'kloudocean-kodex/commandos-core'
+    environment: oci-federation-preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -29,7 +30,9 @@ jobs:
           assert claims["repository"] == "kloudocean-kodex/commandos-core"
           assert claims["ref"] == "refs/heads/phase3/native-api-proof"
           assert claims["event_name"] == "push"
-          fields = ("iss", "aud", "sub", "repository", "repository_id", "repository_owner_id", "ref", "workflow_ref", "job_workflow_ref", "event_name")
+          assert claims["environment"] == "oci-federation-preflight"
+          assert claims["sub"] == "repo:kloudocean-kodex@298832678/commandos-core@1482647033:environment:oci-federation-preflight"
+          fields = ("iss", "aud", "sub", "repository", "repository_id", "repository_owner_id", "ref", "workflow_ref", "job_workflow_ref", "event_name", "environment")
           print("OIDC_METADATA " + json.dumps({k: claims.get(k) for k in fields}, sort_keys=True))
           print("OIDC_PREFLIGHT_OK")
           PY
