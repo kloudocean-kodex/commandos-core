@@ -9,7 +9,7 @@ jobs:
     if: github.repository == 'kloudocean-kodex/commandos-core'
     environment: oci-federation-preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 6
     permissions:
       id-token: write
     steps:
@@ -37,16 +37,26 @@ jobs:
           print("OIDC_PREFLIGHT_OK")
           PY
 
-      - name: Exchange workload JWT for temporary OCI RPST
+      - name: Install pinned Oracle SDK before credential access
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/commandos-oci-venv"
+          "$RUNNER_TEMP/commandos-oci-venv/bin/python" -m pip install --disable-pip-version-check --no-input 'oci==2.193.0'
+
+      - name: Exchange workload JWT and verify read-only OCI access
         shell: bash
         env:
           OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
           OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
           OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+          OCI_INSTANCE_ID: ${{ secrets.OCI_INSTANCE_ID }}
         run: |
-          python3 - <<'PY'
+          "$RUNNER_TEMP/commandos-oci-venv/bin/python" - <<'PY'
           import base64, json, os, re, subprocess, time
           import urllib.error, urllib.parse, urllib.request
+          import oci
+          import logging
+          logging.disable(logging.CRITICAL)
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -114,7 +124,46 @@ jobs:
                   raise ValueError("RPST expiry missing or invalid")
               print("OCI_RPST_EXCHANGE_OK")
               print("Token received; no token, private key, or response body logged.")
-              print("No OCI resource API invoked.")
+              target = os.environ.get("OCI_INSTANCE_ID", "")
+              if not re.fullmatch(r"ocid1\.instance\.oc1\.ap-mumbai-1\.[a-zA-Z0-9]+", target):
+                  print("OCI_READ_PROBE_TARGET_NOT_CONFIGURED")
+                  raise SystemExit(2)
+              rpst_claims = claims_of(token)
+              expected_propagations = {
+                  "ext_repository": "kloudocean-kodex/commandos-core",
+                  "ext_workflow_ref": expected["job_workflow_ref"],
+                  "ext_event_name": "push",
+              }
+              if any(rpst_claims.get(k) != v for k, v in expected_propagations.items()):
+                  print("OCI_RPST_PROPAGATED_CLAIMS_MISMATCH")
+                  raise SystemExit(1)
+              print("OCI_RPST_PROPAGATED_CLAIMS_OK")
+              signer = oci.auth.signers.SecurityTokenSigner(token, oci.signer.load_private_key(private, None))
+              compute = oci.core.ComputeClient({"region": "ap-mumbai-1"}, signer=signer,
+                  retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              try:
+                  result = compute.get_instance(target, retry_strategy=oci.retry.NoneRetryStrategy())
+              except oci.exceptions.ServiceError as exc:
+                  print("OCI_GET_INSTANCE_HTTP_STATUS", exc.status)
+                  raise SystemExit(1)
+              if result.status != 200 or result.data.id != target:
+                  print("OCI_READ_PROBE_TARGET_MISMATCH")
+                  raise SystemExit(1)
+              print("OCI_FEDERATED_GET_INSTANCE_OK")
+              print("NEXUS_RUNNING", result.data.lifecycle_state == "RUNNING")
+              # Harmless negative check: ListInstances in the confirmed compartment.
+              try:
+                  compute.list_instances(result.data.compartment_id, limit=1,
+                      retry_strategy=oci.retry.NoneRetryStrategy())
+              except oci.exceptions.ServiceError as exc:
+                  if exc.status not in (403, 404):
+                      print("OCI_SCOPE_CHECK_HTTP_STATUS", exc.status)
+                      raise SystemExit(1)
+                  print("OCI_LIST_INSTANCES_DENIED")
+              else:
+                  print("OCI_SCOPE_CHECK_UNEXPECTED_LIST_ACCESS")
+                  raise SystemExit(1)
+              print("OCI_READ_ONLY_PREFLIGHT_OK")
           try:
               main()
           except urllib.error.HTTPError as exc:
