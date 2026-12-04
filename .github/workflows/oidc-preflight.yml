@@ -134,8 +134,17 @@ jobs:
                   "ext_workflow_ref": expected["job_workflow_ref"],
                   "ext_event_name": "push",
               }
-              if any(rpst_claims.get(k) != v for k, v in expected_propagations.items()):
+              # OCI emits propagated ext_* claims as var_ext_* in the RPST.
+              # IAM policy expressions retain request.principal.ext_*.
+              missing = [k for k in expected_propagations if "var_" + k not in rpst_claims]
+              mismatched = [k for k, v in expected_propagations.items()
+                            if "var_" + k in rpst_claims and rpst_claims["var_" + k] != v]
+              if missing or mismatched:
                   print("OCI_RPST_PROPAGATED_CLAIMS_MISMATCH")
+                  for k in missing:
+                      print("OCI_RPST_CLAIM_MISSING", "var_" + k)
+                  for k in mismatched:
+                      print("OCI_RPST_CLAIM_VALUE_MISMATCH", "var_" + k)
                   raise SystemExit(1)
               print("OCI_RPST_PROPAGATED_CLAIMS_OK")
               signer = oci.auth.signers.SecurityTokenSigner(token, oci.signer.load_private_key(private, None))
