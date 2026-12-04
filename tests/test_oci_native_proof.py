@@ -13,7 +13,7 @@ class NativeProofTests(unittest.TestCase):
 
     def fixture(self, **changes):
         return dict({"instance-id": self.instance, "instance-agent-command-id": self.command,
-                     "lifecycle-state": "SUCCEEDED", "delivery-state": "ACKNOWLEDGED",
+                     "lifecycle-state": "SUCCEEDED", "delivery-state": "ACKED",
                      "content": {"output-type": "TEXT", "exit-code": 0, "text": p.MARKER + "\n"}}, **changes)
 
     def test_submit_fixed_script(self):
@@ -42,6 +42,14 @@ class NativeProofTests(unittest.TestCase):
                         {"output-type": "TEXT", "exit-code": False, "text": p.MARKER}):
             with patch.object(p, "cli", return_value=self.fixture(content=content)):
                 self.assertFalse(p.inspect(self.command, self.instance, "ap-mumbai-1")["verified"])
+
+    def test_console_label_is_not_api_enum(self):
+        with patch.object(p, "cli", return_value=self.fixture(**{"delivery-state": "ACKNOWLEDGED"})):
+            self.assertFalse(p.inspect(self.command, self.instance, "ap-mumbai-1")["verified"])
+
+    def test_null_text(self):
+        with patch.object(p, "cli", return_value=self.fixture(content={"output-type": "TEXT", "exit-code": 0, "text": None})):
+            self.assertFalse(p.inspect(self.command, self.instance, "ap-mumbai-1")["verified"])
 
     def test_wrong_target(self):
         with patch.object(p, "cli", return_value=self.fixture(**{"instance-id": "other"})):
