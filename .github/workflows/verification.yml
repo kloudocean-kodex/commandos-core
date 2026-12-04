@@ -1,7 +1,7 @@
 name: CommandOS verification
 on:
   push:
-    branches: [main, 'phase2/**', 'phase3/**']
+    branches: [main, 'phase2/**', 'phase3/**', 'phase4/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
