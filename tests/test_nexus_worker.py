@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import subprocess
+import sqlite3
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -55,6 +56,33 @@ class WorkerTests(unittest.TestCase):
             w.atomic_write(p, "second")
             self.assertEqual(p.read_text(), "second")
             self.assertEqual(list(Path(d).iterdir()), [p])
+
+    def test_installed_revision_valid_and_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertIsNone(w.installed_revision(root))
+            (root / "runtime").mkdir()
+            marker = root / "runtime" / "installed-commit"
+            marker.write_text("a" * 40 + "\n")
+            self.assertEqual(w.installed_revision(root), "a" * 40)
+            marker.write_text("main\n")
+            self.assertIsNone(w.installed_revision(root))
+
+    def test_dashboard_reports_revision_locally(self):
+        with tempfile.TemporaryDirectory() as d, sqlite3.connect(":memory:") as db:
+            root = Path(d)
+            (root / "runtime").mkdir()
+            (root / "runtime" / "installed-commit").write_text("b" * 40)
+            state = root / "state"
+            state.mkdir()
+            db.execute("CREATE TABLE task_results (number INTEGER, kind TEXT, status TEXT, finished TEXT, reported INTEGER)")
+            with patch.object(w, "ROOT", root), patch.object(w, "health", return_value={
+                "cpus": 2, "memory_available": 1024, "disk_free": 1024
+            }):
+                w.dashboard(db, state, "online")
+            self.assertEqual(json.loads((state / "status.json").read_text())["installed_commit"], "b" * 40)
+            self.assertIn("b" * 12, (state / "index.html").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
