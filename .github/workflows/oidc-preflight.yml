@@ -1,0 +1,35 @@
+name: OIDC claims preflight
+on:
+  push:
+    branches: ['phase3/native-api-proof']
+    paths: ['.github/workflows/oidc-preflight.yml']
+permissions: {}
+jobs:
+  claims:
+    if: github.repository == 'kloudocean-kodex/commandos-core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Inspect nonsecret workload identity metadata
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.parse, urllib.request
+          audience = "commandos-oci-preflight"
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&" + urllib.parse.urlencode({"audience": audience})
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=20) as response:
+              token = json.load(response)["value"]
+          part = token.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+          assert claims["aud"] == audience
+          assert claims["iss"] == "https://token.actions.githubusercontent.com"
+          assert claims["repository"] == "kloudocean-kodex/commandos-core"
+          assert claims["ref"] == "refs/heads/phase3/native-api-proof"
+          assert claims["event_name"] == "push"
+          fields = ("iss", "aud", "sub", "repository", "repository_id", "repository_owner_id", "ref", "workflow_ref", "job_workflow_ref", "event_name")
+          print("OIDC_METADATA " + json.dumps({k: claims.get(k) for k in fields}, sort_keys=True))
+          print("OIDC_PREFLIGHT_OK")
+          PY
