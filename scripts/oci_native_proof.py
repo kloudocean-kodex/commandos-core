@@ -56,10 +56,10 @@ def inspect(command, instance, region):
     state = data.get("lifecycle-state")
     return {"state": state, "delivery": data.get("delivery-state"),
             "exit_code": content.get("exit-code"),
-            "verified": state == "SUCCEEDED" and data.get("delivery-state") == "ACKNOWLEDGED"
+            "verified": state == "SUCCEEDED" and data.get("delivery-state") == "ACKED"
             and content.get("output-type") == "TEXT"
             and type(content.get("exit-code")) is int and content["exit-code"] == 0
-            and content.get("text", "").strip() == MARKER}
+            and isinstance(content.get("text"), str) and content["text"].strip() == MARKER}
 
 
 def main():
