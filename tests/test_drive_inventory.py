@@ -1,0 +1,55 @@
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+spec=importlib.util.spec_from_file_location("drive_inventory",Path(__file__).resolve().parents[1]/"scripts/drive_inventory.py")
+m=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+class DriveInventoryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.config=self.root/"rclone.conf"
+        self.config.write_text("[commandos-drive]\ntype=drive\nscope=drive.readonly\ntoken=synthetic\n")
+        self.config.chmod(0o600)
+
+    def runner(self,*a,**kw):
+        self.assertIn("lsjson",a[0])
+        return subprocess.CompletedProcess(a[0],0,json.dumps([{"Path":"private.zip","IsDir":False},{"Path":"folder","IsDir":True}]),"")
+
+    def test_inventory_and_private_manifest(self):
+        manifest=m.inventory(self.config,runner=self.runner)
+        self.assertEqual(manifest["summary"],{"entries":2,"directories":1,"files":1})
+        out=self.root/"private"/"manifest.json"
+        self.assertEqual(m.publish(manifest,out)["entries"],2)
+        self.assertEqual(out.stat().st_mode & 0o777,0o600)
+        with self.assertRaises(FileExistsError):
+            m.publish(manifest,out)
+
+    def test_reject_broad_scope(self):
+        self.config.write_text("[commandos-drive]\ntype=drive\nscope=drive\ntoken=synthetic\n")
+        with self.assertRaises(ValueError):
+            m.inventory(self.config,runner=self.runner)
+
+    def test_reject_open_config(self):
+        self.config.chmod(0o644)
+        with self.assertRaises(ValueError):
+            m.inventory(self.config,runner=self.runner)
+
+    def test_reject_bad_folder(self):
+        with self.assertRaises(ValueError):
+            m.inventory(self.config,"../other",runner=self.runner)
+
+    def test_failure_redacted(self):
+        def fail(*a,**kw):
+            return subprocess.CompletedProcess(a[0],1,"","synthetic private error")
+        with self.assertRaisesRegex(RuntimeError,"^listing failed$"):
+            m.inventory(self.config,runner=fail)
+
+if __name__=="__main__":
+    unittest.main()
