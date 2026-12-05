@@ -32,6 +32,16 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(w.job_type(issue, 7, self.now))
     def test_pull_request(self):
         self.assertIsNone(w.job_type(dict(self.issue, pull_request={}), 7, self.now))
+    def test_drive_inventory_fixed_job(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(w, "ROOT", Path(d)):
+            with patch("drive_inventory.inventory", return_value={"summary":{"entries":71}}) as inv:
+                result=w.execute("drive-inventory",None,"")
+            inv.assert_called_once()
+            self.assertTrue(result["local_manifest_written"])
+            self.assertEqual(result["summary"],{"entries":71})
+            manifests=list((Path(d)/"private/manifests").glob("drive-job-*.json"))
+            self.assertEqual(len(manifests),1)
+            self.assertEqual(manifests[0].stat().st_mode & 0o777,0o600)
     def test_oci_discovery(self):
         names = ("compartments", "region_subscriptions", "current_compartment_instances",
                  "limit_services", "limits:compute", "limits:block-storage", "limits:object-storage")
