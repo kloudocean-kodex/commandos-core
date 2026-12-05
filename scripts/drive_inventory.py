@@ -1,0 +1,82 @@
+"""Bounded local Drive inventory. No credential or filename output to stdout."""
+import argparse
+import configparser
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+
+REMOTE = "commandos-drive"
+CONFIG = Path.home() / ".config/rclone/rclone.conf"
+
+def check_config(path):
+    path = Path(path)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("configuration permissions")
+    c = configparser.ConfigParser(interpolation=None)
+    c.read(path)
+    if c.get(REMOTE, "type", fallback="") != "drive" or c.get(REMOTE, "scope", fallback="") != "drive.readonly":
+        raise ValueError("configured scope must be drive.readonly")
+    if not c.get(REMOTE, "token", fallback=""):
+        raise ValueError("missing token")
+
+def inventory(config, folder="", runner=subprocess.run):
+    check_config(config)
+    if folder.startswith("/") or any(p in (".", "..") for p in folder.split("/")) or any(ord(c)<32 for c in folder):
+        raise ValueError("invalid folder")
+    result = runner(["rclone", "lsjson", REMOTE+":"+folder, "--config", str(config),
+                     "--max-depth", "1", "--contimeout", "15s", "--timeout", "60s",
+                     "--retries", "1", "--low-level-retries", "2"],
+                    capture_output=True, text=True, timeout=180, check=False)
+    if result.returncode:
+        raise RuntimeError("listing failed")
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list) or len(rows)>100000:
+        raise ValueError("invalid or oversized listing")
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("Path"),str) or not isinstance(row.get("IsDir"),bool):
+            raise ValueError("invalid entry")
+    summary = {"entries":len(rows), "directories":sum(r["IsDir"] for r in rows),
+               "files":sum(not r["IsDir"] for r in rows)}
+    return {"schema":1,"observed_at":datetime.now(timezone.utc).isoformat(),
+            "folder":folder,"scope":"single directory level; configured scope only; no token introspection or content transfer",
+            "summary":summary,"entries":rows}
+
+def publish(manifest, output):
+    output=Path(output)
+    parent=output.parent
+    parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    info=parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+        raise ValueError("output directory must be owner-only")
+    fd,tmp=tempfile.mkstemp(prefix=".drive-inventory-",dir=parent)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as f:
+            json.dump(manifest,f,ensure_ascii=True,indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp,output)
+    finally:
+        os.unlink(tmp)
+    return manifest["summary"]
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output",type=Path)
+    parser.add_argument("--folder",default="")
+    args=parser.parse_args()
+    try:
+        summary=publish(inventory(CONFIG,args.folder),args.output)
+    except Exception:
+        print("COMMANDOS_DRIVE_INVENTORY_FAILED")
+        return 1
+    print(json.dumps(summary,sort_keys=True))
+    print("COMMANDOS_DRIVE_INVENTORY_OK")
+    return 0
+
+if __name__=="__main__":
+    raise SystemExit(main())
