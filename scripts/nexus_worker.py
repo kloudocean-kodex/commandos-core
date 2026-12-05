@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path.home() / "commandos"
 TITLE = "CommandOS: task v2"
 MARKER = "<!-- commandos-task-v2 -->"
-JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery", "capabilities-demo"}
+JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery", "capabilities-demo", "drive-inventory"}
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -115,6 +115,12 @@ def execute(kind, api, base):
                 "system": platform.system(), "release": platform.release(),
                 "tools": {name: bool(shutil.which(name)) for name in
                           ("git", "docker", "oci", "aws", "gcloud", "az", "tofu", "ansible")}}
+    if kind == "drive-inventory":
+        from drive_inventory import CONFIG, inventory, publish
+        import uuid
+        target = ROOT / "private" / "manifests" / ("drive-job-" + uuid.uuid4().hex + ".json")
+        summary = publish(inventory(CONFIG), target)
+        return {"local_manifest_written": True, "summary": summary}
     if kind == "oci-discovery":
         python = ROOT / "venvs" / "oci" / "bin" / "python"
         adapter = ROOT / "runtime" / "oci_discovery.py"
