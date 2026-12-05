@@ -133,11 +133,21 @@ def execute(kind, api, base):
         return {"github_api": bool(meta.get("id"))}
     raise ValueError("Unknown job")
 
+def installed_revision(root):
+    """Local HQ evidence only; a missing/invalid marker is explicitly unknown."""
+    try:
+        value = (root / "runtime" / "installed-commit").read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
 def dashboard(db, state, status, remaining=None):
     counts = dict(db.execute("SELECT status, count(*) FROM task_results GROUP BY status"))
     recent = [dict(zip(("number", "job", "status", "finished", "reported"), row))
               for row in db.execute("SELECT number, kind, status, finished, reported FROM task_results ORDER BY finished DESC LIMIT 20")]
     snapshot = {"version": 2, "updated_at": stamp(), "worker_status": status,
+                "installed_commit": installed_revision(ROOT),
                 "github_rate_remaining": remaining, "capacity": health(), "counts": counts,
                 "recent_jobs": recent, "supported_jobs": sorted(JOBS)}
     atomic_write(state / "status.json", json.dumps(snapshot, indent=2))
@@ -145,6 +155,7 @@ def dashboard(db, state, status, remaining=None):
     gib = lambda n: f"{n / 2**30:.1f} GiB"
     metrics = [("CPU", h["cpus"]), ("Memory available", gib(h["memory_available"])),
                ("Disk free", gib(h["disk_free"])), ("Worker", status),
+               ("Runtime revision", (snapshot["installed_commit"] or "unknown")[:12]),
                ("Completed jobs", counts.get("passed", 0)), ("Failed jobs", counts.get("failed", 0))]
     esc = lambda x: html.escape(str(x))
     cards = "".join(f"<section><small>{esc(k)}</small><strong>{esc(v)}</strong></section>" for k,v in metrics)
