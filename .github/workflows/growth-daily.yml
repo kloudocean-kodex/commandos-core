@@ -1,0 +1,32 @@
+name: GrowthEngine daily public homepage check
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/public_website_audit.py', '.github/workflows/growth-daily.yml']
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: growthengine-public-homepage
+  cancel-in-progress: false
+jobs:
+  public-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Public homepage diagnostic
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          sys.path.insert(0, 'scripts')
+          from public_website_audit import audit
+          result = audit()
+          print(json.dumps(result, sort_keys=True))
+          if result.get("status") != "observed" or result.get("http_status") != 200:
+              sys.exit(1)
+          PY
