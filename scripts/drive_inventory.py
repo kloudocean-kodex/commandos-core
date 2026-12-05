@@ -64,15 +64,44 @@ def publish(manifest, output):
         os.unlink(tmp)
     return manifest["summary"]
 
+def failure_code(exc, stage):
+    """Return fixed diagnostic codes; never print arbitrary exception text."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "LIST_TIMEOUT"
+    if isinstance(exc, configparser.Error):
+        return "CONFIG_PARSE_FAILED"
+    if isinstance(exc, json.JSONDecodeError):
+        return "LIST_JSON_INVALID"
+    if isinstance(exc, FileExistsError):
+        return "MANIFEST_ALREADY_EXISTS" if stage == "PUBLISH" else "INVENTORY_FILE_EXISTS"
+    if isinstance(exc, FileNotFoundError):
+        return stage + "_FILE_NOT_FOUND"
+    if isinstance(exc, PermissionError):
+        return stage + "_PERMISSION_DENIED"
+    known = {
+        "configuration permissions": "CONFIG_PERMISSIONS",
+        "configured scope must be drive.readonly": "CONFIG_SCOPE_OR_BACKEND",
+        "missing token": "CONFIG_TOKEN_MISSING",
+        "invalid folder": "FOLDER_INVALID",
+        "listing failed": "RCLONE_LIST_FAILED",
+        "invalid or oversized listing": "LIST_INVALID_OR_OVERSIZED",
+        "invalid entry": "LIST_ENTRY_INVALID",
+        "output directory must be owner-only": "MANIFEST_DIRECTORY_PERMISSIONS",
+    }
+    return known.get(str(exc), stage + "_UNCLASSIFIED")
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
     parser.add_argument("--folder",default="")
     args=parser.parse_args()
+    stage = "INVENTORY"
     try:
-        summary=publish(inventory(CONFIG,args.folder),args.output)
-    except Exception:
-        print("COMMANDOS_DRIVE_INVENTORY_FAILED")
+        manifest = inventory(CONFIG,args.folder)
+        stage = "PUBLISH"
+        summary = publish(manifest,args.output)
+    except Exception as exc:
+        print("COMMANDOS_DRIVE_INVENTORY_FAILED:", failure_code(exc, stage))
         return 1
     print(json.dumps(summary,sort_keys=True))
     print("COMMANDOS_DRIVE_INVENTORY_OK")
