@@ -45,6 +45,21 @@ class DriveInventoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.inventory(self.config,runner=self.runner)
 
+    def test_recursive_metadata_coverage(self):
+        def listing(*a,**kw):
+            self.assertIn("--recursive",a[0])
+            self.assertNotIn("--max-depth",a[0])
+            self.assertEqual(kw["timeout"],600)
+            rows=[{"Path":"nested","IsDir":True},
+                  {"Path":"nested/a.zip","IsDir":False,"Size":100},
+                  {"Path":"nested/a.zip","IsDir":False,"Size":200},
+                  {"Path":"native-doc","IsDir":False,"Size":-1}]
+            return subprocess.CompletedProcess(a[0],0,json.dumps(rows),"")
+        result=m.inventory(self.config,runner=listing,recursive=True)
+        self.assertEqual(result["summary"],{"entries":4,"directories":1,"files":3,"known_file_bytes":300,
+            "unknown_size_files":1,"duplicate_path_groups":1,"zip_files":2})
+        self.assertEqual(len(result["entries"]),4)
+
     def test_reject_open_config(self):
         self.config.chmod(0o644)
         with self.assertRaises(ValueError):
