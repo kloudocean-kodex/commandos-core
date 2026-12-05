@@ -1,6 +1,7 @@
 """Bounded local Drive inventory. No credential or filename output to stdout."""
 import argparse
 import configparser
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -25,14 +26,15 @@ def check_config(path):
         raise ValueError("missing token")
     return c.get(REMOTE, "scope")
 
-def inventory(config, folder="", runner=subprocess.run):
+def inventory(config, folder="", runner=subprocess.run, recursive=False):
     configured_scope = check_config(config)
     if folder.startswith("/") or any(p in (".", "..") for p in folder.split("/")) or any(ord(c)<32 for c in folder):
         raise ValueError("invalid folder")
+    depth = ["--recursive"] if recursive else ["--max-depth", "1"]
     result = runner(["rclone", "lsjson", REMOTE+":"+folder, "--config", str(config),
-                     "--max-depth", "1", "--contimeout", "15s", "--timeout", "60s",
+                     *depth, "--contimeout", "15s", "--timeout", "60s",
                      "--retries", "1", "--low-level-retries", "2"],
-                    capture_output=True, text=True, timeout=180, check=False)
+                    capture_output=True, text=True, timeout=600 if recursive else 180, check=False)
     if result.returncode:
         raise RuntimeError("listing failed")
     rows = json.loads(result.stdout)
@@ -43,9 +45,16 @@ def inventory(config, folder="", runner=subprocess.run):
             raise ValueError("invalid entry")
     summary = {"entries":len(rows), "directories":sum(r["IsDir"] for r in rows),
                "files":sum(not r["IsDir"] for r in rows)}
+    if recursive:
+        files = [row for row in rows if not row["IsDir"]]
+        paths = Counter(row["Path"] for row in rows)
+        summary.update({"known_file_bytes":sum(row["Size"] for row in files if type(row.get("Size")) is int and row["Size"] >= 0),
+                        "unknown_size_files":sum(not (type(row.get("Size")) is int and row["Size"] >= 0) for row in files),
+                        "duplicate_path_groups":sum(n > 1 for n in paths.values()),
+                        "zip_files":sum(row["Path"].lower().endswith(".zip") for row in files)})
     return {"schema":1,"observed_at":datetime.now(timezone.utc).isoformat(),
             "folder":folder,"configured_oauth_scope":configured_scope,
-            "scope":"single directory level; listing only; no token introspection or content transfer",
+            "scope":("recursive" if recursive else "single directory level")+"; listing only; no token introspection or content transfer",
             "summary":summary,"entries":rows}
 
 def publish(manifest, output):
@@ -96,10 +105,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
     parser.add_argument("--folder",default="")
+    parser.add_argument("--recursive",action="store_true",help="Inventory nested entries; subject to listing limits")
     args=parser.parse_args()
     stage = "INVENTORY"
     try:
-        manifest = inventory(CONFIG,args.folder)
+        manifest = inventory(CONFIG,args.folder,recursive=args.recursive)
         stage = "PUBLISH"
         summary = publish(manifest,args.output)
     except Exception as exc:
