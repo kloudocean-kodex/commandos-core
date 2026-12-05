@@ -31,8 +31,17 @@ class DriveInventoryTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             m.publish(manifest,out)
 
-    def test_reject_broad_scope(self):
+    def test_full_scope_still_lists_only(self):
         self.config.write_text("[commandos-drive]\ntype=drive\nscope=drive\ntoken=synthetic\n")
+        def listing_only(*a,**kw):
+            self.assertEqual(a[0][:3],["rclone","lsjson","commandos-drive:"])
+            return self.runner(*a,**kw)
+        result=m.inventory(self.config,runner=listing_only)
+        self.assertEqual(result["configured_oauth_scope"],"drive")
+        self.assertEqual(result["summary"]["entries"],2)
+
+    def test_reject_unsupported_scope(self):
+        self.config.write_text("[commandos-drive]\ntype=drive\nscope=drive.metadata.readonly\ntoken=synthetic\n")
         with self.assertRaises(ValueError):
             m.inventory(self.config,runner=self.runner)
 
@@ -52,7 +61,7 @@ class DriveInventoryTest(unittest.TestCase):
             m.inventory(self.config,runner=fail)
 
     def test_diagnostic_codes_redact_untrusted_details(self):
-        self.assertEqual(m.failure_code(ValueError("configured scope must be drive.readonly"),"INVENTORY"),"CONFIG_SCOPE_OR_BACKEND")
+        self.assertEqual(m.failure_code(ValueError("configured scope must be drive or drive.readonly"),"INVENTORY"),"CONFIG_SCOPE_OR_BACKEND")
         self.assertEqual(m.failure_code(RuntimeError("private synthetic token"),"INVENTORY"),"INVENTORY_UNCLASSIFIED")
         self.assertEqual(m.failure_code(subprocess.TimeoutExpired(["private"],180),"INVENTORY"),"LIST_TIMEOUT")
         self.assertEqual(m.failure_code(FileExistsError("private filename"),"PUBLISH"),"MANIFEST_ALREADY_EXISTS")
