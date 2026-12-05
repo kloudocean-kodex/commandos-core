@@ -51,5 +51,11 @@ class DriveInventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"^listing failed$"):
             m.inventory(self.config,runner=fail)
 
+    def test_diagnostic_codes_redact_untrusted_details(self):
+        self.assertEqual(m.failure_code(ValueError("configured scope must be drive.readonly"),"INVENTORY"),"CONFIG_SCOPE_OR_BACKEND")
+        self.assertEqual(m.failure_code(RuntimeError("private synthetic token"),"INVENTORY"),"INVENTORY_UNCLASSIFIED")
+        self.assertEqual(m.failure_code(subprocess.TimeoutExpired(["private"],180),"INVENTORY"),"LIST_TIMEOUT")
+        self.assertEqual(m.failure_code(FileExistsError("private filename"),"PUBLISH"),"MANIFEST_ALREADY_EXISTS")
+
 if __name__=="__main__":
     unittest.main()
