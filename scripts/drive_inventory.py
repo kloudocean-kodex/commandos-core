@@ -19,13 +19,14 @@ def check_config(path):
         raise ValueError("configuration permissions")
     c = configparser.ConfigParser(interpolation=None)
     c.read(path)
-    if c.get(REMOTE, "type", fallback="") != "drive" or c.get(REMOTE, "scope", fallback="") != "drive.readonly":
-        raise ValueError("configured scope must be drive.readonly")
+    if c.get(REMOTE, "type", fallback="") != "drive" or c.get(REMOTE, "scope", fallback="") not in {"drive", "drive.readonly"}:
+        raise ValueError("configured scope must be drive or drive.readonly")
     if not c.get(REMOTE, "token", fallback=""):
         raise ValueError("missing token")
+    return c.get(REMOTE, "scope")
 
 def inventory(config, folder="", runner=subprocess.run):
-    check_config(config)
+    configured_scope = check_config(config)
     if folder.startswith("/") or any(p in (".", "..") for p in folder.split("/")) or any(ord(c)<32 for c in folder):
         raise ValueError("invalid folder")
     result = runner(["rclone", "lsjson", REMOTE+":"+folder, "--config", str(config),
@@ -43,7 +44,8 @@ def inventory(config, folder="", runner=subprocess.run):
     summary = {"entries":len(rows), "directories":sum(r["IsDir"] for r in rows),
                "files":sum(not r["IsDir"] for r in rows)}
     return {"schema":1,"observed_at":datetime.now(timezone.utc).isoformat(),
-            "folder":folder,"scope":"single directory level; configured scope only; no token introspection or content transfer",
+            "folder":folder,"configured_oauth_scope":configured_scope,
+            "scope":"single directory level; listing only; no token introspection or content transfer",
             "summary":summary,"entries":rows}
 
 def publish(manifest, output):
@@ -80,7 +82,7 @@ def failure_code(exc, stage):
         return stage + "_PERMISSION_DENIED"
     known = {
         "configuration permissions": "CONFIG_PERMISSIONS",
-        "configured scope must be drive.readonly": "CONFIG_SCOPE_OR_BACKEND",
+        "configured scope must be drive or drive.readonly": "CONFIG_SCOPE_OR_BACKEND",
         "missing token": "CONFIG_TOKEN_MISSING",
         "invalid folder": "FOLDER_INVALID",
         "listing failed": "RCLONE_LIST_FAILED",
