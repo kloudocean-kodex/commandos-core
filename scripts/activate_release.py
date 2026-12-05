@@ -17,7 +17,7 @@ from stage_release import FILES
 
 RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
            "resource_headroom.py", "execution_router.py", "integration_demo.py",
-           "vision_fixture.py")
+           "vision_fixture.py", "drive_inventory.py")
 TIMER = "commandos-nexus.timer"
 SERVICE = "commandos-nexus.service"
 
