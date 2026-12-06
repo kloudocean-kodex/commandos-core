@@ -1,5 +1,7 @@
 """Free-tier text generation. Pollinations is first; keyed providers join only when a key file exists."""
 import json
+from pathlib import Path
+import stat
 import time
 import urllib.error
 import urllib.parse
@@ -8,6 +10,9 @@ import urllib.request
 from adapter_credentials import blocked, credential
 
 PROMPT = "Reply with the single word pong."
+ARITHMETIC = "What is 17 plus 25? Reply with only the number."
+FIXED_PROBES = {"availability": PROMPT, "arithmetic": ARITHMETIC}
+EXPECTED_OUTPUT = {PROMPT: "pong", ARITHMETIC: "42"}
 PROVIDERS = (
     {"name": "pollinations", "model": "openai", "needs_key": False},
     {"name": "gemini", "model": "gemini-2.0-flash", "needs_key": True},
@@ -26,19 +31,57 @@ class Quota:
         self.window = window
         self.events = []
 
-    def allow(self, provider, now):
+    def reserve(self, provider, now):
         self.events = [item for item in self.events if now - item[1] < self.window]
-        return sum(provider == name for name, _ in self.events) < self.limit
-
-    def record(self, provider, now):
+        if sum(provider == name for name, _ in self.events) >= self.limit:
+            return False
         self.events.append((provider, now))
+        return True
+
+
+class PersistentQuota:
+    """Reserve a local attempt before a request, including requests that later fail."""
+
+    def __init__(self, work):
+        self.work = work
+
+    def reserve(self, provider, now):
+        from archive_transfer import atomic_write, private_work, require_private
+
+        names = {p["name"] for p in PROVIDERS}
+        with private_work(self.work):
+            path = self.work / "attempts.json"
+            try:
+                require_private(path, stat.S_ISREG)
+                with path.open("rb") as stream:
+                    raw = stream.read(16385)
+                if len(raw) > 16384:
+                    raise ValueError("invalid quota history")
+                events = json.loads(raw)
+            except FileNotFoundError:
+                events = []
+            if not isinstance(events, list) or any(
+                    not isinstance(event, list) or len(event) != 2
+                    or not isinstance(event[0], str) or event[0] not in names
+                    or type(event[1]) is not int or not 0 <= event[1] <= now for event in events):
+                raise ValueError("invalid quota history")
+            current = [event for event in events if now - event[1] < 86400]
+            matching = [stamp for name, stamp in current if name == provider]
+            if len(matching) >= 30 or sum(now - stamp < 60 for stamp in matching) >= 5:
+                return False
+            atomic_write(path, current + [[provider, now]])
+            return True
 
 
 def run(params=None):
-    mode = (params or {}).get("mode", "offline")
+    params = params or {}
+    mode = params.get("mode", "offline")
     if mode != "live":
         return empty("offline", "offline")
-    return generate(PROMPT)
+    prompt = FIXED_PROBES.get(params.get("probe", "availability"))
+    if prompt is None:
+        return empty("rejected", "unknown fixed probe")
+    return generate(prompt, quota=PersistentQuota(Path.home() / "commandos/state/ai-quota"))
 
 
 def empty(status, reason, provider=None, model=None, latency_ms=None, tokens=None, cost_usd=None):
@@ -47,8 +90,9 @@ def empty(status, reason, provider=None, model=None, latency_ms=None, tokens=Non
 
 
 def generate(prompt, *, transports=None, keys=None, quota=None, now=None):
-    if prompt != PROMPT or any(word in prompt.lower() for word in ("token", "password", "secret", "api key")):
+    if not isinstance(prompt, str) or prompt not in EXPECTED_OUTPUT:
         return empty("rejected", "prompt is not an approved test prompt")
+    expected = EXPECTED_OUTPUT[prompt]
     now = int(time.time()) if now is None else now
     quota = quota or Quota()
     keys = keys if keys is not None else live_keys()
@@ -64,23 +108,26 @@ def generate(prompt, *, transports=None, keys=None, quota=None, now=None):
         if item["needs_key"] and not key:
             skipped.append(name)
             continue
-        if not quota.allow(name, now):
+        try:
+            reserved = quota.reserve(name, now)
+        except (OSError, ValueError, ImportError):
+            return blocked("ai quota state unavailable")
+        if not reserved:
             skipped.append(name + ":quota")
             continue
         started = time.monotonic()
         try:
             text, tokens = transports[name](prompt, key, item["model"])
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
             skipped.append(name + ":failed")
             continue
-        if not isinstance(text, str) or text.strip() != "pong":
+        if not isinstance(text, str) or text.strip() != expected:
             skipped.append(name + ":unexpected-response")
             continue
-        quota.record(name, now)
-        return {"status": "ok", "reason": None, "text": "pong", "provider": name,
+        return {"status": "ok", "reason": None, "text": expected, "provider": name,
                 "model": item["model"], "latency_ms": int((time.monotonic() - started) * 1000),
                 "tokens": tokens if type(tokens) is int and tokens >= 0 else None,
-                "cost_usd": None}
+                "fallback_used": bool(skipped), "provider_observations": skipped, "cost_usd": None}
     if skipped and all(item["needs_key"] and not keys.get(item["name"]) for item in PROVIDERS if item["needs_key"]) and "pollinations:failed" in skipped:
         return empty("BLOCKED", "no free provider available")
     if not any(not item["needs_key"] or keys.get(item["name"]) for item in PROVIDERS):
@@ -89,11 +136,9 @@ def generate(prompt, *, transports=None, keys=None, quota=None, now=None):
 
 
 def live_keys():
-    keys = {"pollinations": None}
-    for name, filename, env in (("gemini", "gemini.key", "GEMINI_API_KEY"),
-                                ("openrouter", "openrouter.key", "OPENROUTER_API_KEY")):
-        keys[name] = credential(filename, env)
-    return keys
+    # A key alone does not establish a zero-budget Gemini project.
+    return {"pollinations": None, "gemini": None,
+            "openrouter": credential("openrouter.key", "OPENROUTER_API_KEY")}
 
 
 def _read(url, headers, timeout=20):

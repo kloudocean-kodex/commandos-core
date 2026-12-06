@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Project only owner-local evidence to a private dashboard JSON file."""
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -273,7 +273,7 @@ def _timers(runner, *, units=UNITS):
     return states
 
 
-def _atomic_snapshot(state, payload):
+def _atomic_snapshot(state, payload, name="dashboard-snapshot.json"):
     raw = (json.dumps(payload, sort_keys=True, allow_nan=False) + "\n").encode()
     fd, pending = tempfile.mkstemp(prefix=".dashboard-", dir=state)
     temporary = Path(pending)
@@ -282,7 +282,7 @@ def _atomic_snapshot(state, payload):
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, state / "dashboard-snapshot.json")
+        os.replace(temporary, state / name)
         parent = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(parent)
@@ -291,6 +291,57 @@ def _atomic_snapshot(state, payload):
     finally:
         temporary.unlink(missing_ok=True)
     return len(raw)
+
+
+def write_daily_report(root, *, now):
+    """Save one owner-only report per IST date using the existing runtime evidence."""
+    check_utc_second(now)
+    state = Path(root) / "state"
+    private(state.lstat(), stat.S_ISDIR)
+    day = (_at(now) + timedelta(hours=5, minutes=30)).date()
+    report_name = f"layer1-report-{day}.json"
+    try:
+        payload = json.loads(_read_private(state / report_name, 16000))
+    except FileNotFoundError:
+        pass
+    else:
+        if payload.get("schema_version") != 1 or payload.get("report_date_ist") != str(day):
+            raise ValueError("invalid existing daily report")
+        return "already-recorded"
+
+    snapshot = json.loads(_read_private(state / "dashboard-snapshot.json", 64000))
+    heartbeat = snapshot.get("heartbeat") or {}
+    revision = _commit(Path(root))
+    observed = oci.utc_time(heartbeat.get("last_heartbeat_at"))
+    if revision is None or snapshot.get("installed_commit") != revision or heartbeat.get("stale") is not False or observed is None:
+        return "awaiting-current-heartbeat"
+    start = max(0, (now // 300 - 287) * 300)
+    with _connect(state / "worker.sqlite3") as db:
+        rows = db.execute("SELECT t.idempotency_key, a.execution_provider, e.status, e.ended_at "
+                          "FROM execution_records e JOIN private_tasks t ON (e.tenant,e.task_id)=(t.tenant,t.task_id) "
+                          "JOIN private_task_attempts a ON (e.tenant,e.task_id,e.attempt)=(a.tenant,a.task_id,a.attempt) "
+                          "WHERE e.tenant='nexus' AND e.operation='nexus.heartbeat' AND e.ended_at BETWEEN ? AND ?",
+                          (start, now))
+        slots = set()
+        failures = 0
+        for key, provider, status, ended in rows:
+            if not _matches(TIMER_PROVIDER, provider):
+                continue
+            if status != "succeeded":
+                failures += 1
+                continue
+            slot = ended - ended % 300
+            if key == f"nexus.heartbeat:{slot}":
+                slots.add(slot)
+    report = {"schema_version": 1, "report_date_ist": str(day), "generated_at": _utc(now),
+              "installed_commit": revision, "window_start": _utc(start),
+              "scheduled_heartbeat_slots": (now - start) // 300 + 1,
+              "observed_successful_slots": len(slots), "failed_timer_attempts": failures,
+              "heartbeat": heartbeat, "queue_depth": snapshot.get("queue_depth"),
+              "inventory": snapshot.get("inventory"), "oci_usage": snapshot.get("oci_usage"),
+              "adapter_attempts": snapshot.get("adapters"), "timers": snapshot.get("timers")}
+    _atomic_snapshot(state, report, report_name)
+    return "recorded"
 
 
 def write_snapshot(root, *, now, database=None, timer_runner=None, boot_time=None):

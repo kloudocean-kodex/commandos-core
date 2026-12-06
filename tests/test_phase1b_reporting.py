@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import adapter_inventory as inventory
+import adapter_ai as ai
 import adapter_oci_usage as oci
 import nexus_heartbeat as heartbeat
 import dashboard_snapshot as snapshot
@@ -22,6 +23,25 @@ import private_task_ledger as ledger
 
 QUERY_START = datetime(2026, 12, 6, 13, 0, 24, tzinfo=timezone.utc)
 QUERY_END = QUERY_START + timedelta(seconds=3)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Checks owner-only quota filesystem")
+class PersistentAiQuotaTests(unittest.TestCase):
+    def test_attempts_survive_new_instances_and_fallback_is_bounded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder) / "quota"
+            for _ in range(5):
+                self.assertTrue(ai.PersistentQuota(work).reserve("pollinations", 1000))
+            def fail(*args):
+                raise AssertionError("limited provider was invoked")
+            result = ai.generate(ai.ARITHMETIC,
+                                 transports={"pollinations": fail, "openrouter": lambda *args: ("42", 3)},
+                                 keys={"openrouter": "test-key"}, quota=ai.PersistentQuota(work), now=1001)
+            self.assertTrue(result["fallback_used"])
+            self.assertEqual(result["provider_observations"], ["pollinations:quota", "gemini"])
+            self.assertEqual(result["provider"], "openrouter")
+            self.assertEqual(ai.PersistentQuota(work).reserve("pollinations", 1060), True)
+            self.assertEqual((work / "attempts.json").stat().st_mode & 0o777, 0o600)
 
 
 def usage_item(currency="SGD", amount=Decimal("0.00"), offset=0):
@@ -333,16 +353,35 @@ class SnapshotReportingTests(unittest.TestCase):
         with patch.object(snapshot, "_connect", side_effect=self.inventory_reader), patch.object(
                 snapshot, "_atomic_snapshot", side_effect=lambda state, payload:
                 inventory._publish(state / "dashboard-snapshot.json", payload)), patch.object(
-                oci, "query", side_effect=AssertionError("reporting made a provider request")):
+                oci, "query", side_effect=AssertionError("reporting made a provider request")), patch.object(
+                snapshot, "write_daily_report", return_value="recorded") as daily:
             result = heartbeat.refresh_reporting(self.db, self.root, self.outputs,
                                                  clock=lambda: self.now, timer_runner=lambda _: "active")
-        self.assertEqual(result, {"inventory": "current", "dashboard": "ok"})
+        self.assertEqual(result, {"inventory": "current", "dashboard": "ok", "daily_report": "recorded"})
+        daily.assert_called_once_with(self.root, now=self.now)
         manifest = json.loads((self.outputs.parent / "inventory.json").read_bytes())
         rendered = json.loads((self.outputs.parent / "dashboard-snapshot.json").read_bytes())
         self.assertEqual(manifest["registry"], {"status": "missing", "repositories": None, "sources": None})
         self.assertEqual(manifest["drive_quota"], {"status": "unknown"})
         self.assertFalse(manifest["ingest"])
         self.assertEqual(rendered["inventory"]["evidence_sha256"], manifest["evidence_sha256"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Checks Linux private and SQLite file modes")
+    def test_daily_report_preserves_one_snapshot_and_uses_actual_timer_evidence(self):
+        self.produce_heartbeat()
+        snapshot.write_snapshot(self.root, now=self.now, boot_time=self.now - 600,
+                                timer_runner=lambda _: "active")
+        self.assertEqual(snapshot.write_daily_report(self.root, now=self.now), "recorded")
+        paths = list((self.root / "state").glob("layer1-report-*.json"))
+        self.assertEqual(len(paths), 1)
+        raw = paths[0].read_bytes()
+        report = json.loads(raw)
+        self.assertEqual(report["installed_commit"], self.revision)
+        self.assertEqual(report["observed_successful_slots"], 1)
+        self.assertEqual(report["scheduled_heartbeat_slots"], 288)
+        self.assertEqual(paths[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(snapshot.write_daily_report(self.root, now=self.now + 60), "already-recorded")
+        self.assertEqual(paths[0].read_bytes(), raw)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Checks Linux private and SQLite file modes")
     def test_snapshot_is_local_only_and_does_not_mutate_the_ledger(self):

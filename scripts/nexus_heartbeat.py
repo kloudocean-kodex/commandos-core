@@ -293,7 +293,7 @@ def systemd_provider(role):
 def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
     """Refresh owner reports independently of heartbeat and probe outcomes."""
     from adapter_inventory import refresh_inventory
-    from dashboard_snapshot import _timers, write_snapshot
+    from dashboard_snapshot import _timers, write_daily_report, write_snapshot
 
     states = _timers(timer_runner)
 
@@ -309,7 +309,11 @@ def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
         dashboard_status = write_snapshot(root, now=clock(), timer_runner=cached_state)["status"]
     except (OSError, ValueError, sqlite3.Error):
         dashboard_status = "unavailable"
-    return {"inventory": inventory_status, "dashboard": dashboard_status}
+    try:
+        report_status = write_daily_report(root, now=clock()) if dashboard_status == "ok" else "unavailable"
+    except (OSError, ValueError, sqlite3.Error):
+        report_status = "unavailable"
+    return {"inventory": inventory_status, "dashboard": dashboard_status, "daily_report": report_status}
 
 
 class ReportingTimeout(BaseException):

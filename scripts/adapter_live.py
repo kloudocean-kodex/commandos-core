@@ -124,6 +124,7 @@ def main(argv=None):
     parser.add_argument("--action", default="")
     parser.add_argument("--file-id", default="")
     parser.add_argument("--to", default="")
+    parser.add_argument("--probe", choices=("availability", "arithmetic"))
     parser.add_argument("--url", default="")
     parser.add_argument("--kind", choices=("html", "json", "render"))
     parser.add_argument("--run-id", default="default",
@@ -138,6 +139,10 @@ def main(argv=None):
         params["file_id"] = args.file_id
     if args.to:
         params["to"] = args.to
+    if args.probe:
+        if args.adapter != "adapter_ai":
+            parser.error("--probe requires the AI adapter")
+        params["probe"] = args.probe
     if args.url or args.kind:
         if args.adapter != "adapter_web":
             parser.error("--url and --kind require the web adapter")
