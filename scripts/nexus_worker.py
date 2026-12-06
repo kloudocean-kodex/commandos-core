@@ -110,7 +110,9 @@ def execute(kind, api, base):
     if kind == "capabilities-demo":
         from integration_demo import run_demo
         return run_demo()
-    if kind in ("healthcheck", "dashboard-refresh"):
+    if kind == "healthcheck":
+        return healthcheck_report()
+    if kind == "dashboard-refresh":
         return health()
     if kind == "inventory":
         return {"health": health(), "python": platform.python_version(),
@@ -148,6 +150,93 @@ def installed_revision(root):
     except (OSError, UnicodeError):
         return None
     return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+def _safe_text(value):
+    if not isinstance(value, str) or not value:
+        return "unknown"
+    cleaned = "".join(ch for ch in value if ch.isalnum() or ch in " ._-/")
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:80] or "unknown"
+
+
+def _num(value):
+    if type(value) is bool:
+        return "unknown"
+    if type(value) is int and value >= 0:
+        return str(value)
+    if type(value) is float and value >= 0 and value == value:
+        return f"{value:.2f}"
+    return "unknown"
+
+
+def os_pretty():
+    try:
+        text = Path("/etc/os-release").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return platform.system() or "unknown"
+    name = ""
+    for line in text.splitlines():
+        if line.startswith("PRETTY_NAME="):
+            name = line.split("=", 1)[1].strip().strip('"')
+            break
+    cleaned = _safe_text(name)
+    return cleaned if cleaned != "unknown" else (platform.system() or "unknown")
+
+
+def systemd_states(runner=None):
+    """Read-only active state. A missing user bus is reported, not fatal."""
+    units = ("commandos-nexus.service", "commandos-nexus.timer", "commandos-heartbeat.timer")
+    states = {}
+    for unit in units:
+        if runner is not None:
+            state = runner(unit)
+        else:
+            try:
+                proc = subprocess.run(["systemctl", "--user", "is-active", unit],
+                                      capture_output=True, text=True, timeout=2)
+                state = (proc.stdout or "").strip().split()[:1]
+                state = state[0] if state else "unknown"
+            except (OSError, subprocess.TimeoutExpired):
+                state = "unavailable"
+        states[unit] = state if isinstance(state, str) and re.fullmatch(r"[a-z0-9-]{1,32}", state) else "unknown"
+    return states
+
+
+def healthcheck_report(root=None, runner=None):
+    """Host metrics for the public healthcheck reply. No names, tokens, or paths."""
+    root = ROOT if root is None else Path(root)
+    snap = health()
+    revision = installed_revision(root) or "unknown"
+    return {"cpu_count": snap["cpus"], "load_1m": snap["load_1m"],
+            "ram_total_bytes": snap["memory_total"], "ram_available_bytes": snap["memory_available"],
+            "disk_total_bytes": snap["disk_total"], "disk_free_bytes": snap["disk_free"],
+            "uptime_seconds": snap["uptime_seconds"], "os": os_pretty(),
+            "systemd": systemd_states(runner), "revision": revision, "spend_usd": 0}
+
+
+def public_reply(kind, status, result=None):
+    lines = [MARKER, "Task: " + kind, "Result: " + status]
+    if kind != "healthcheck":
+        return "\n".join(lines)
+    data = result if isinstance(result, dict) else {}
+    lines.append("CPU: " + _num(data.get("cpu_count")))
+    lines.append("Load_1m: " + _num(data.get("load_1m")))
+    lines.append("RAM_total_bytes: " + _num(data.get("ram_total_bytes")))
+    lines.append("RAM_available_bytes: " + _num(data.get("ram_available_bytes")))
+    lines.append("Disk_total_bytes: " + _num(data.get("disk_total_bytes")))
+    lines.append("Disk_free_bytes: " + _num(data.get("disk_free_bytes")))
+    lines.append("Uptime_seconds: " + _num(data.get("uptime_seconds")))
+    lines.append("OS: " + _safe_text(data.get("os")))
+    systemd = data.get("systemd") if isinstance(data.get("systemd"), dict) else {}
+    parts = [_safe_text(name) + "=" + _safe_text(systemd[name]) for name in sorted(systemd)]
+    lines.append("Systemd: " + (" ".join(parts) if parts else "unknown"))
+    revision = data.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        revision = "unknown"
+    lines.append("Revision: " + revision)
+    lines.append("Spend_usd: " + ("0" if data.get("spend_usd") == 0 else "unknown"))
+    return "\n".join(lines)
 
 
 def dashboard(db, state, status, remaining=None):
@@ -205,7 +294,7 @@ def run(db, state):
                 continue
             number = issue["number"]
             key = str(meta["id"]) + ":" + str(issue["id"])
-            row = db.execute("SELECT kind,status FROM task_results WHERE id=?", (key,)).fetchone()
+            row = db.execute("SELECT kind,status,result FROM task_results WHERE id=?", (key,)).fetchone()
             if row is None:
                 try:
                     result = execute(kind, api, base)
@@ -220,7 +309,11 @@ def run(db, state):
                 if row[0] != kind:
                     continue
                 status = row[1]
-            reply = MARKER + "\nTask: " + kind + "\nResult: " + status
+                try:
+                    result = json.loads(row[2]) if row[2] else None
+                except json.JSONDecodeError:
+                    result = None
+            reply = public_reply(kind, status, result)
             found = False
             for p in range(1, 11):
                 comments = api.call(base + f"/issues/{number}/comments?per_page=100&page={p}")
@@ -256,6 +349,13 @@ def main():
         with sqlite3.connect(state / "worker.sqlite3") as db:
             db.execute("CREATE TABLE IF NOT EXISTS task_results (id TEXT PRIMARY KEY, number INTEGER, kind TEXT, status TEXT, finished TEXT, result TEXT, reported INTEGER)")
             initialize_private_tasks(db)
+            try:
+                import private_task_ledger as tasks
+                tasks.recover_expired_executions(db, tenant="nexus", employee="nexus-timer",
+                                                 now=int(time.time()))
+                db.commit()
+            except Exception as exc:
+                print("Recovery error: " + type(exc).__name__, file=sys.stderr)
             try:
                 run(db, state)
             except Exception as exc:

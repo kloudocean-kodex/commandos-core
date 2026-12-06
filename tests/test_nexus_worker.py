@@ -93,6 +93,29 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(json.loads((state / "status.json").read_text())["installed_commit"], "b" * 40)
             self.assertIn("b" * 12, (state / "index.html").read_text())
 
+    def test_healthcheck_reply_reports_host_metrics(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "runtime").mkdir()
+            (root / "runtime" / "installed-commit").write_text("c" * 40 + "\n")
+            report = w.healthcheck_report(root, runner=lambda unit: "active")
+            reply = w.public_reply("healthcheck", "passed", report)
+        self.assertIn("CPU: " + str(report["cpu_count"]), reply)
+        self.assertIn("RAM_total_bytes: " + str(report["ram_total_bytes"]), reply)
+        self.assertIn("RAM_available_bytes: " + str(report["ram_available_bytes"]), reply)
+        self.assertIn("Disk_total_bytes: " + str(report["disk_total_bytes"]), reply)
+        self.assertIn("Disk_free_bytes: " + str(report["disk_free_bytes"]), reply)
+        self.assertIn("Uptime_seconds: " + str(report["uptime_seconds"]), reply)
+        self.assertIn("OS: " + report["os"], reply)
+        self.assertIn("commandos-nexus.timer=active", reply)
+        self.assertIn("commandos-heartbeat.timer=active", reply)
+        self.assertIn("Revision: " + "c" * 40, reply)
+        self.assertIn("Spend_usd: 0", reply)
+        self.assertGreater(report["ram_total_bytes"], 0)
+        self.assertGreater(report["disk_free_bytes"], 0)
+        self.assertEqual(w.public_reply("inventory", "passed", {"cpu_count": 1}),
+                         w.MARKER + "\nTask: inventory\nResult: passed")
+
 
 if __name__ == "__main__":
     unittest.main()
