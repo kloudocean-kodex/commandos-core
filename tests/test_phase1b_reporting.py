@@ -64,6 +64,34 @@ class ZohoOauthReadTests(unittest.TestCase):
         with patch.object(mail, "read_owner_file", side_effect=[None, "owner@example.com"]):
             self.assertEqual(mail.zoho_oauth_read("live", request=forbidden)["status"], "BLOCKED")
 
+    def test_zoho_sender_must_be_enabled_for_the_selected_mailbox(self):
+        mailbox = "owner@example.com"
+        address = "owner-inbox@example.com"
+        account = {"status": {"code": 200}, "data": {"primaryEmailAddress": mailbox, "sendMailDetails": [
+            {"fromAddress": "alias@example.com", "status": True},
+            {"fromAddress": "disabled@example.com", "status": False}]}}
+        path = mail.ZOHO_ACCOUNTS + "/12"
+        with patch.object(mail, "_zoho_session", return_value=(mailbox, path, "test.token")), patch.object(
+                mail, "allow_list", return_value=address):
+            calls = []
+            def request(url, **options):
+                calls.append((url, options))
+                return account if url == path else {"status": {"code": 200}}
+
+            senders = mail.zoho_sender_action("live", "oauth-senders", mailbox=mailbox, request=request)
+            self.assertEqual(senders["senders"], ["alias@example.com"])
+            for mode, sender, status in (("live", "disabled@example.com", "rejected"),
+                                         ("dry-run", "alias@example.com", "dry-run"),
+                                         ("live", "alias@example.com", "ok")):
+                result = mail.zoho_sender_action(mode, "oauth-send", mailbox=mailbox, sender=sender,
+                                                 recipient=address, request=request)
+                self.assertEqual(result["status"], status)
+        writes = [(url, kwargs["message"]) for url, kwargs in calls if "message" in kwargs]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][0], path + "/messages")
+        self.assertEqual(writes[0][1]["fromAddress"], "alias@example.com")
+        self.assertEqual(writes[0][1]["toAddress"], address)
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Checks owner-only quota filesystem")
 class PersistentAiQuotaTests(unittest.TestCase):

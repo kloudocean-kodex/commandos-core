@@ -19,18 +19,23 @@ OWNER_ADAPTER_LEASE_SECONDS = 300
 
 
 def _params(adapter, params):
-    clean = heartbeat._params({key: value for key, value in params.items() if key != "to"})
+    mail_fields = ("to", "mailbox", "from_email")
+    clean = heartbeat._params({key: value for key, value in params.items() if key not in mail_fields})
     if adapter == "adapter_email":
         clean.setdefault("provider", "gmail")
         clean.setdefault("action", "send")
-    if "to" in params:
+    for name in mail_fields:
+        if name not in params:
+            continue
         if adapter != "adapter_email":
-            raise ValueError("Recipient is only valid for the mail adapter")
+            raise ValueError("Mail addresses require the mail adapter")
+        if name != "to" and (clean["provider"] != "zoho" or not clean["action"].startswith("oauth-")):
+            raise ValueError("Mailbox and From selection require Zoho OAuth")
         from adapter_email import normalize_recipient
-        address = normalize_recipient(params["to"])
+        address = normalize_recipient(params[name])
         if address is None:
-            raise ValueError("Use one valid mail recipient")
-        clean["to"] = address
+            raise ValueError("Use one valid email address")
+        clean[name] = address
     return clean
 
 
@@ -51,7 +56,8 @@ def record(db, output_dir, adapter, params, now, *, key=None, run_id="default",
         ledger.checked(ledger.IDENTIFIER, run_id)
         key = "l1b-" + heartbeat._digest(adapter, run_id, clean)
     ledger.checked(ledger.IDENTIFIER, key)
-    if adapter == "adapter_email" and clean.get("mode") == "live" and clean.get("action", "send") == "send":
+    if (adapter == "adapter_email" and clean.get("mode") == "live"
+            and clean.get("action", "send") in ("send", "oauth-send")):
         # Never reclaim a delivery that may already have been accepted by SMTP.
         max_attempts = 1
     digest = heartbeat._digest(adapter, key, clean)
@@ -124,6 +130,8 @@ def main(argv=None):
     parser.add_argument("--action", default="")
     parser.add_argument("--file-id", default="")
     parser.add_argument("--to", default="")
+    parser.add_argument("--mailbox", default="")
+    parser.add_argument("--from-email", default="")
     parser.add_argument("--probe", choices=("availability", "arithmetic", "fallback"))
     parser.add_argument("--url", default="")
     parser.add_argument("--kind", choices=("html", "json", "render"))
@@ -139,6 +147,10 @@ def main(argv=None):
         params["file_id"] = args.file_id
     if args.to:
         params["to"] = args.to
+    if args.mailbox:
+        params["mailbox"] = args.mailbox
+    if args.from_email:
+        params["from_email"] = args.from_email
     if args.probe:
         if args.adapter != "adapter_ai":
             parser.error("--probe requires the AI adapter")
