@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -13,7 +14,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import adapter_inventory as inventory
 import adapter_oci_usage as oci
+import nexus_heartbeat as heartbeat
 import dashboard_snapshot as snapshot
 import private_task_ledger as ledger
 
@@ -237,6 +240,109 @@ class SnapshotReportingTests(unittest.TestCase):
         self.assertNotIn("sentinel", json.dumps(stored))
         self.write(self.outputs / f"{exec_id}.json", b"{}")
         self.assertIsNone(snapshot._usage(self.db, self.outputs, self.now)["amount"])
+
+    def inventory_reader(self, database):
+        conn = sqlite3.connect(database)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return closing(conn)
+
+    def test_hourly_inventory_keeps_verified_metadata_private_and_reuses_receipt(self):
+        self.now = self.now - self.now % 3600 + 10
+        config = self.root / "config"
+        config.mkdir(mode=0o700)
+        self.write(config / "inventory-registry.json",
+                   b'{"schema":1,"repositories":["declared-only"],"sources":["source-private-label"]}')
+        self.write(config / "unrelated-owner-file", b"sentinel-not-for-inventory")
+        self.write(self.runtime / "adapter_drive.py", b"")
+        self.write(self.runtime / "adapter_email.py", b"")
+        self.produce(employee="nexus-adapter", operation="adapter_email", key="email-offline",
+                     started=self.now - 7, ended=self.now - 5, artifact={"status": "offline"})
+        self.produce(employee="nexus-adapter", operation="adapter_drive", key="drive-quota-receipt",
+                     started=self.now - 5, ended=self.now - 3,
+                     artifact={"status": "ok", "action": "quota", "total": 50, "used": 10, "free": 40,
+                               "private_response": "sentinel-not-for-inventory"})
+        with patch.object(snapshot, "_connect", side_effect=self.inventory_reader):
+            for observed in (self.now, self.now + 300):
+                self.assertEqual(inventory.refresh_inventory(
+                    self.db, self.root, self.outputs, now=observed, clock=lambda: observed,
+                    timer_runner=lambda _: "active"), "current")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM execution_records WHERE operation=?",
+                                         (inventory.INVENTORY_OPERATION,)).fetchone()[0], 1)
+        manifest = json.loads((self.outputs.parent / "inventory.json").read_bytes())
+        self.assertEqual(manifest["registry"]["sources"], ["source-private-label"])
+        self.assertEqual(manifest["drive_quota"]["free"], 40)
+        self.assertEqual(manifest["drive_quota"]["age_seconds"], 3)
+        by_name = {item["name"]: item for item in manifest["adapters"]}
+        self.assertEqual(by_name["adapter_email"]["observation"]["status"], "unknown")
+        self.assertEqual(by_name["adapter_email"]["observation"]["last_receipt_status"], "offline")
+        self.assertEqual(by_name["adapter_cloudflare"]["observation"]["status"], "unsupported")
+        self.assertEqual(len(manifest["timers"]), 3)
+        self.assertTrue(next(item for item in manifest["adapters"] if item["name"] == "adapter_drive")["installed"])
+        self.assertNotIn("sentinel-not-for-inventory", json.dumps(manifest))
+        view = snapshot._inventory(self.db, self.outputs, self.now + 4, self.revision)
+        self.assertFalse(view["stale"])
+        self.assertEqual(view["installed_adapters"], 2)
+        self.assertNotIn("source-private-label", json.dumps(view))
+        self.assertTrue(snapshot._inventory(self.db, self.outputs, self.now + 3901, self.revision)["stale"])
+        next_revision = "b" * 40
+        self.assertEqual(snapshot._inventory(self.db, self.outputs, self.now + 4, next_revision)["status"], "unknown")
+        self.write(self.runtime / "installed-commit", (next_revision + "\n").encode())
+        with patch.object(snapshot, "_connect", side_effect=self.inventory_reader):
+            self.assertEqual(inventory.refresh_inventory(self.db, self.root, self.outputs, now=self.now + 5,
+                                                         clock=lambda: self.now + 5,
+                                                         timer_runner=lambda _: "active"), "current")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM execution_records WHERE operation=?",
+                                         (inventory.INVENTORY_OPERATION,)).fetchone()[0], 2)
+        new_manifest = json.loads((self.outputs.parent / "inventory.json").read_bytes())
+        self.assertEqual(new_manifest["revision"], next_revision)
+        self.assertFalse(snapshot._inventory(self.db, self.outputs, self.now + 5, next_revision)["stale"])
+        digest = new_manifest["evidence_sha256"]
+        row = self.db.execute("SELECT e.exec_id FROM execution_records e JOIN private_tasks t "
+                              "ON e.task_id=t.task_id WHERE t.result_sha256=?", (digest,)).fetchone()
+        self.write(self.outputs / f"{row[0]}.json", b"{}")
+        self.assertEqual(snapshot._inventory(self.db, self.outputs, self.now + 5, next_revision)["status"], "unknown")
+
+    def test_inventory_retry_expires_at_hour_boundary_and_reporting_budget_defers(self):
+        deadline = self.now - self.now % 3600 + 3600
+        with patch.object(snapshot, "_connect", side_effect=self.inventory_reader):
+            with patch.object(inventory, "capture_inventory", side_effect=TimeoutError):
+                first = deadline - 90
+                self.assertEqual(inventory.refresh_inventory(self.db, self.root, self.outputs, now=first,
+                                                             clock=lambda: first), "queued")
+                row = self.db.execute("SELECT task_id, deadline, attempts FROM private_tasks WHERE operation=?",
+                                      (inventory.INVENTORY_OPERATION,)).fetchone()
+                self.assertEqual((row["deadline"], row["attempts"]), (deadline, 1))
+                late = deadline - 10
+                self.assertEqual(inventory.refresh_inventory(self.db, self.root, self.outputs, now=late,
+                                                             clock=lambda: late), "deferred")
+            next_hour = deadline + 5
+            self.assertEqual(inventory.refresh_inventory(self.db, self.root, self.outputs, now=next_hour,
+                                                         clock=lambda: next_hour,
+                                                         timer_runner=lambda _: "active"), "current")
+        expired = self.db.execute("SELECT status, attempts FROM private_tasks WHERE task_id=?",
+                                  (row["task_id"],)).fetchone()
+        self.assertEqual(tuple(expired), ("failed", 1))
+        with patch.object(heartbeat, "refresh_reporting") as reporting:
+            self.assertEqual(heartbeat.bounded_reporting(self.db, self.root, self.outputs, elapsed=119),
+                             {"status": "deferred"})
+            reporting.assert_not_called()
+
+    def test_inventory_and_dashboard_refresh_without_registry_or_provider_access(self):
+        self.produce_heartbeat()
+        with patch.object(snapshot, "_connect", side_effect=self.inventory_reader), patch.object(
+                snapshot, "_atomic_snapshot", side_effect=lambda state, payload:
+                inventory._publish(state / "dashboard-snapshot.json", payload)), patch.object(
+                oci, "query", side_effect=AssertionError("reporting made a provider request")):
+            result = heartbeat.refresh_reporting(self.db, self.root, self.outputs,
+                                                 clock=lambda: self.now, timer_runner=lambda _: "active")
+        self.assertEqual(result, {"inventory": "current", "dashboard": "ok"})
+        manifest = json.loads((self.outputs.parent / "inventory.json").read_bytes())
+        rendered = json.loads((self.outputs.parent / "dashboard-snapshot.json").read_bytes())
+        self.assertEqual(manifest["registry"], {"status": "missing", "repositories": None, "sources": None})
+        self.assertEqual(manifest["drive_quota"], {"status": "unknown"})
+        self.assertFalse(manifest["ingest"])
+        self.assertEqual(rendered["inventory"]["evidence_sha256"], manifest["evidence_sha256"])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Checks Linux private and SQLite file modes")
     def test_snapshot_is_local_only_and_does_not_mutate_the_ledger(self):

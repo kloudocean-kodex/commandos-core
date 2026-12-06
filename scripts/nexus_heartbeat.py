@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import sqlite3
 import stat
@@ -27,6 +28,8 @@ PROBE_CONCURRENCY = 2
 PROBE_LEASE_SECONDS = 15
 PROBE_WORKER_LIMIT = 3
 INTERVAL = 300
+MAX_REPORTING_SECONDS = 25
+REPORTING_DEADLINE_SECONDS = 105
 FORBIDDEN = {"token", "password", "secret", "authorization", "api_key", "credential", "private_key"}
 
 
@@ -287,7 +290,54 @@ def systemd_provider(role):
     return f"nexus-default-{role}"
 
 
+def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
+    """Refresh owner reports independently of heartbeat and probe outcomes."""
+    from adapter_inventory import refresh_inventory
+    from dashboard_snapshot import _timers, write_snapshot
+
+    states = _timers(timer_runner)
+
+    def cached_state(unit):
+        return states[unit]
+
+    try:
+        inventory_status = refresh_inventory(db, root, output, now=clock(),
+                                             timer_runner=cached_state, clock=clock)
+    except (OSError, ValueError, sqlite3.Error):
+        inventory_status = "unavailable"
+    try:
+        dashboard_status = write_snapshot(root, now=clock(), timer_runner=cached_state)["status"]
+    except (OSError, ValueError, sqlite3.Error):
+        dashboard_status = "unavailable"
+    return {"inventory": inventory_status, "dashboard": dashboard_status}
+
+
+class ReportingTimeout(BaseException):
+    """Interrupt optional reporting without interrupting heartbeat or probe work."""
+
+
+def _reporting_timeout(signum, frame):
+    raise ReportingTimeout
+
+
+def bounded_reporting(db, root, output, *, elapsed):
+    # The oneshot has a 120-second timeout. Leave 15 seconds for cleanup and shutdown.
+    budget = min(MAX_REPORTING_SECONDS, REPORTING_DEADLINE_SECONDS - elapsed)
+    if budget <= 0 or signal.getitimer(signal.ITIMER_REAL)[0]:
+        return {"status": "deferred"}
+    previous_handler = signal.signal(signal.SIGALRM, _reporting_timeout)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, budget)
+        return refresh_reporting(db, root, output)
+    except ReportingTimeout:
+        return {"status": "timed-out"}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
 def main(argv=None):
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_subparsers(dest="action")
     submit = action.add_parser("probe-submit")
@@ -322,7 +372,8 @@ def main(argv=None):
                 else:
                     result = run_heartbeat(db, utc_now(), output, root, execution_provider=systemd_provider("heartbeat"))
                     result["probe_counts"] = drain_probes(database, state, output, systemd_provider("probe"))
-    summary = {key: result[key] for key in ("status", "task_id", "exec_id", "attempt", "error_type", "probe_counts")
+                    result["reporting"] = bounded_reporting(db, root, output, elapsed=time.monotonic() - started)
+    summary = {key: result[key] for key in ("status", "task_id", "exec_id", "attempt", "error_type", "probe_counts", "reporting")
                if key in result}
     print(json.dumps(summary, sort_keys=True))
     if result["status"] in ("failed", "blocked", "evidence_missing") or result.get("probe_counts", {}).get("failed"):

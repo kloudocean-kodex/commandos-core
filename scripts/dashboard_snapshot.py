@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 
+import adapter_inventory as inventory
 import adapter_oci_usage as oci
 from private_task_broker import private, unique_fields
 from private_task_ledger import TaskConflict, check_utc_second
@@ -42,6 +43,7 @@ FROM private_tasks t
 JOIN private_task_attempts a ON a.tenant=t.tenant AND a.task_id=t.task_id AND a.attempt=t.attempts
 LEFT JOIN execution_records e ON e.tenant=a.tenant AND e.task_id=a.task_id AND e.attempt=a.attempt
 WHERE t.tenant='nexus' AND t.employee=? AND (? IS NULL OR t.operation=?)
+  AND (? IS NULL OR t.idempotency_key LIKE ?)
 ORDER BY a.claimed_at DESC, a.observed_closed_at DESC, t.task_id DESC
 LIMIT ?
 """
@@ -91,8 +93,9 @@ def _connect(database):
     return closing(conn)
 
 
-def _attempts(db, employee, operation, count=1):
-    return db.execute(RECORDS, (employee, operation, operation, count)).fetchall()
+def _attempts(db, employee, operation, count=1, *, key_prefix=None):
+    pattern = key_prefix + "%" if key_prefix is not None else None
+    return db.execute(RECORDS, (employee, operation, operation, pattern, pattern, count)).fetchall()
 
 
 def _matches(pattern, value):
@@ -228,9 +231,35 @@ def _usage(db, outputs, now):
             "currency": None, "amount": None, "spend_usd": None, "freshness": None}
 
 
-def _timers(runner):
+def _inventory(db, outputs, now, revision):
+    missing = {"status": "unknown", "reason": "no-verified-inventory", "stale": True}
+    for row in _attempts(db, "nexus-adapter", inventory.INVENTORY_OPERATION, 10,
+                         key_prefix=inventory.INVENTORY_RUN_PREFIX):
+        payload = _artifact(outputs, row, now)
+        if (payload is None or payload.get("status") != "ok" or payload.get("schema") != 1
+                or revision is None or payload.get("revision") != revision):
+            continue
+        observed = oci.utc_time(payload.get("observed_at"))
+        adapters = payload.get("adapters")
+        registry = payload.get("registry")
+        if (observed is None or not row["started_at"] <= observed.timestamp() <= row["ended_at"]
+                or not isinstance(adapters, list) or not isinstance(registry, dict)):
+            continue
+        age = now - int(observed.timestamp())
+        registry_status = registry.get("status")
+        return {"status": "verified", "observed_at": _utc(int(observed.timestamp())),
+                "age_seconds": age, "stale": age > inventory.INVENTORY_INTERVAL + 300,
+                "evidence_sha256": row["result_sha256"], "registered_adapters": len(adapters),
+                "installed_adapters": sum(isinstance(adapter, dict) and adapter.get("installed") is True
+                                          for adapter in adapters),
+                "owner_registry_status": registry_status if registry_status in
+                ("owner-declared", "missing", "unverified") else "unknown"}
+    return missing
+
+
+def _timers(runner, *, units=UNITS):
     states = {}
-    for unit in UNITS:
+    for unit in units:
         try:
             if runner is None:
                 reply = subprocess.run(["systemctl", "--user", "is-active", unit],
@@ -278,6 +307,7 @@ def write_snapshot(root, *, now, database=None, timer_runner=None, boot_time=Non
         "heartbeat": {"last_heartbeat_at": None, "stale": True, "reason": "ledger-unavailable"},
         "queue_depth": None, "oci_usage": {"status": "unknown", "reason": "ledger-unavailable", "spend_usd": None},
         "adapters": [],
+        "inventory": {"status": "unknown", "reason": "ledger-unavailable", "stale": True},
     }
     try:
         with _connect(Path(database) if database is not None else state / "worker.sqlite3") as db:
@@ -288,6 +318,7 @@ def write_snapshot(root, *, now, database=None, timer_runner=None, boot_time=Non
                 "SELECT count(*) FROM private_tasks WHERE tenant='nexus' AND status IN ('queued','leased')"
             ).fetchone()[0]
             payload["oci_usage"] = _usage(db, outputs, now)
+            payload["inventory"] = _inventory(db, outputs, now, revision)
             payload["adapters"] = [_project_attempt(row, now)
                                    for row in _attempts(db, "nexus-adapter", None, 20)
                                    if re.fullmatch(r"adapter_[a-z0-9_]{1,40}", row["operation"])]

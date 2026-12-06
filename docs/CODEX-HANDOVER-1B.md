@@ -42,6 +42,16 @@ Cloudflare writes one value only to its own disposable test namespace. A pass re
 
 The web renderer uses the owner-local Playwright Chromium installation under `~/commandos/venvs/web`. The reviewed staged `scripts/install_playwright_chromium.sh` prepares that environment and tests a local browser launch. Run `adapter_live.py --adapter adapter_web --mode live --kind render --url https://example.com/` after the browser launch check. The Drive action `read --file-id ID` resolves metadata and size for an exact authorized object. The inventory export-plan checks capacity only. The Phase 1B checks leave the nominated 5.34 GiB export at its source.
 
+## Automatic private inventory
+
+The existing heartbeat refreshes the private dashboard on its regular cadence. It records one inventory observation per UTC hour and installed revision in the same private task ledger. Retries expire at the end of that hour. Optional reporting is bounded so the existing heartbeat and probe outcomes still get recorded. The owner can optionally create `~/commandos/config/inventory-registry.json` as a regular mode-0600 file with this shape:
+
+~~~json
+{"schema":1,"repositories":["approved-repository-label"],"sources":["approved-source-label"]}
+~~~
+
+Use at most 16 unique labels per list. The inventory records owner declarations, the registered and installed adapter set, actual user timer states, free disk on the state filesystem, and verified cached adapter receipts. Missing registry or quota evidence stays unknown. Cached provider observations carry an age and live claims require separate evidence. Dry runs and offline receipts leave provider availability unknown. Collection uses no network calls and reads no source content. The owner-only `state/inventory.json` includes the receipt digest. The private dashboard projects inventory age and counts without including the owner labels.
+
 ## Private evidence
 
 The OCI adapter asks the provider for the prior complete UTC day. Its receipt records query timestamps, period, currency, amount and ingestion status. Non-USD amounts stay in the provider currency. The dashboard reads a verified saved billing receipt and labels its age separately from the provider reporting period. It also checks the stored heartbeat against the installed revision and the current boot.
