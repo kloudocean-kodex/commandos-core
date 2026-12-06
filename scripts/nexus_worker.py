@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path.home() / "commandos"
 TITLE = "CommandOS: task v2"
 MARKER = "<!-- commandos-task-v2 -->"
-JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery"}
+JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery", "capabilities-demo"}
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -105,6 +105,9 @@ class GitHub:
             raise
 
 def execute(kind, api, base):
+    if kind == "capabilities-demo":
+        from integration_demo import run_demo
+        return run_demo()
     if kind in ("healthcheck", "dashboard-refresh"):
         return health()
     if kind == "inventory":
