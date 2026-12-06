@@ -10,14 +10,31 @@ import subprocess
 import sys
 import tempfile
 
-FILES = ("scripts/nexus_worker.py", "scripts/oci_discovery.py",
-         "scripts/capability_catalog.py", "scripts/resource_headroom.py",
-         "scripts/execution_router.py", "scripts/integration_demo.py",
-         "scripts/vision_fixture.py", "scripts/stage_release.py",
-         "scripts/activate_release.py", "tests/test_stage_release.py",
+RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
+           "resource_headroom.py", "execution_router.py", "integration_demo.py",
+           "vision_fixture.py", "drive_inventory.py", "archive_inventory.py",
+           "private_task_ledger.py", "private_task_broker.py", "private_task_transport.py",
+           "archive_transfer.py", "archive_ingest.py",
+           "adapter_dispatch.py", "adapter_registry.py", "adapter_resource_probe.py",
+           "adapter_credentials.py", "adapter_cloudflare.py", "adapter_email.py",
+           "adapter_ai.py", "adapter_web.py", "adapter_drive.py", "adapter_inventory.py",
+           "adapter_oci_usage.py", "adapter_dashboard.py", "adapter_live.py",
+           "dashboard_snapshot.py", "nexus_heartbeat.py")
+HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
+FILES = tuple("scripts/" + name for name in RUNTIME) + (
+         "scripts/stage_release.py", "scripts/activate_release.py",
+         "scripts/deploy_verify_rollback.py",
+         "scripts/install_playwright_chromium.sh",
+         "tests/test_phase1a.py",
+         *("systemd/" + name for name in HEARTBEAT_UNITS),
+         "tests/test_drive_inventory.py", "tests/test_archive_inventory.py",
+         "tests/test_archive_ingest.py", "tests/test_private_task_ledger.py", "tests/test_private_task_broker.py",
+         "tests/test_private_task_transport.py", "tests/test_stage_release.py",
          "tests/test_capability_catalog.py", "tests/test_resource_headroom.py",
          "tests/test_execution_router.py", "tests/test_integration_demo.py",
-         "tests/test_activate_release.py", "tests/test_nexus_worker.py")
+         "tests/test_activate_release.py", "tests/test_phase1b.py",
+         "tests/test_phase1b_provider_regressions.py", "tests/test_phase1b_reporting.py",
+         "tests/test_nexus_worker.py")
 
 
 def git(repo, *args):
@@ -46,7 +63,8 @@ def stage(repo, commit, releases):
             raw = git(repo, "show", commit + ":" + name)
             dest = candidate / name
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            compile(raw, name, "exec")
+            if dest.suffix == ".py":
+                compile(raw, name, "exec")
             dest.write_bytes(raw)
             dest.chmod(0o600)
             hashes[name] = hashlib.sha256(raw).hexdigest()

@@ -1,7 +1,7 @@
 name: CommandOS verification
 on:
   push:
-    branches: [main, 'phase2/**', 'phase3/**']
+    branches: [main, 'phase2/**', 'phase3/**', 'phase4/**', 'cursor/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -20,6 +20,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
-
       - name: Stage exact CI commit and rerun candidate tests
         run: python3 scripts/stage_release.py --repo . --commit "$GITHUB_SHA" --releases "$RUNNER_TEMP/commandos-releases"

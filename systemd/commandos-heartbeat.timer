@@ -1,0 +1,10 @@
+[Unit]
+Description=CommandOS Nexus heartbeat every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

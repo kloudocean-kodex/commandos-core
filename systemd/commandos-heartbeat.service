@@ -1,0 +1,11 @@
+[Unit]
+Description=CommandOS Nexus five-minute heartbeat
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/commandos/runtime/nexus_heartbeat.py
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+NoNewPrivileges=yes

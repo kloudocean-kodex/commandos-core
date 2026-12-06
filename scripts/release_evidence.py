@@ -1,0 +1,85 @@
+"""Read-only exact-revision CI evidence. Eligibility is NOT deployment authorization."""
+import argparse
+import json
+import re
+import urllib.request
+
+REPO = "kloudocean-kodex/commandos-core"
+REPO_ID = 1482647033
+WORKFLOW_ID = 440221406
+OWNER_ID = 298832678
+BRANCH = "phase4/persistent-release"
+JOBS = {"tests (ubuntu-24.04)", "tests (ubuntu-24.04-arm)"}
+STEPS = {"Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+         "Run python3 -m unittest discover -s tests -v",
+         "Stage exact CI commit and rerun candidate tests"}
+
+
+def verify(target, run_id, run, jobs):
+    if not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{40}", target):
+        raise ValueError("full revision required")
+    if type(run_id) is not int or run_id <= 0:
+        raise ValueError("positive run ID required")
+    expected = {"id": run_id, "head_sha": target, "workflow_id": WORKFLOW_ID,
+                "path": ".github/workflows/verification.yml", "event": "push",
+                "head_branch": BRANCH, "status": "completed", "conclusion": "success"}
+    if any(run.get(k) != v for k, v in expected.items()):
+        raise ValueError("run mismatch")
+    if (run.get("head_repository", {}).get("id") != REPO_ID or
+            run.get("repository", {}).get("id") != REPO_ID or
+            run.get("actor", {}).get("id") != OWNER_ID):
+        raise ValueError("repository or actor mismatch")
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("invalid attempt")
+    rows = jobs.get("jobs", [])
+    if jobs.get("total_count") != 2 or len(rows) != 2 or {j.get("name") for j in rows} != JOBS:
+        raise ValueError("matrix mismatch")
+    for j in rows:
+        if (j.get("run_id") != run_id or j.get("run_attempt") != attempt or
+                j.get("head_sha") != target or j.get("status") != "completed" or
+                j.get("conclusion") != "success"):
+            raise ValueError("job mismatch")
+        steps = j.get("steps", [])
+        for name in STEPS:
+            matches = [s for s in steps if s.get("name") == name]
+            if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success":
+                raise ValueError("required step not successful")
+    return {"revision": target, "run_id": run_id, "attempt": attempt,
+            "status": "ci-evidence-verified", "deployment_authorized": False}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch(path):
+    req = urllib.request.Request("https://api.github.com/repos/" + REPO + path,
+        headers={"Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28",
+                 "User-Agent": "CommandOS-release-evidence/1"})
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
+        raw = response.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise ValueError("response too large")
+    return json.loads(raw)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("revision")
+    p.add_argument("run_id", type=int)
+    a = p.parse_args()
+    if a.run_id <= 0:
+        p.error("positive run ID required")
+    run = fetch(f"/actions/runs/{a.run_id}")
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("invalid attempt")
+    jobs = fetch(f"/actions/runs/{a.run_id}/attempts/{attempt}/jobs?per_page=100")
+    print(json.dumps(verify(a.revision, a.run_id, run, jobs), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

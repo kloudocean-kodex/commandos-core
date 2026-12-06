@@ -24,7 +24,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         self.v = patch.object(m, "validate").start()
         self.c = patch.object(m, "ctl").start()
         self.p = patch.object(m, "probe").start()
-        def activate(root, commit):
+        def activate(root, commit, *, verify_rollback=False):
             self.marker.write_text(commit)
             return {"installed": commit}
         self.a = patch.object(m, "activate", side_effect=activate).start()
