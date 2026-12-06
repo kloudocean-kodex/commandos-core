@@ -152,13 +152,13 @@ def generate(prompt, *, transports=None, keys=None, quota=None, now=None, contro
     skipped = []
     for item in PROVIDERS:
         name = item["name"]
-        if name not in transports:
-            continue
         key = keys.get(name)
         if key == "DENIED":
             return blocked("ai key file permissions")
         if item["needs_key"] and not key:
             skipped.append(name)
+            continue
+        if name not in transports:
             continue
         try:
             reserved = quota.reserve(name, now)
