@@ -42,20 +42,29 @@ def git_read(repo, *args):
                           timeout=20).stdout
 
 
-def inspect(root, repo, revision):
+def verify_revision(repo, revision):
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("full reviewed commit SHA required")
     if git_read(repo, "rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
         raise ValueError("commit mismatch")
+
+
+def reference_file(repo, revision, path):
+    entry = git_read(repo, "ls-tree", revision, "--", path)
+    if not entry or entry.split()[0] not in (b"100644", b"100755"):
+        raise ValueError("candidate file is not regular")
+    raw = git_read(repo, "show", revision + ":" + path)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("candidate file too large")
+    return raw
+
+
+def inspect(root, repo, revision):
+    verify_revision(repo, revision)
     root = Path(root).absolute()
     files = {}
     for name in MODULES:
-        expected = git_read(repo, "show", revision + ":scripts/" + name)
-        if len(expected) > MAX_BYTES:
-            raise ValueError("candidate module too large")
-        entry = git_read(repo, "ls-tree", revision, "--", "scripts/" + name)
-        if not entry or entry.split()[0] not in (b"100644", b"100755"):
-            raise ValueError("candidate module is not regular")
+        expected = reference_file(repo, revision, "scripts/" + name)
         try:
             actual = read_regular(root / "release-controller" / "bin" / name)
             files[name] = "match" if digest(actual) == digest(expected) else "mismatch"
