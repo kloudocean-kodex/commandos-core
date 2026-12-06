@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -36,6 +37,22 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(result["installed"], self.new)
         self.assertEqual((self.runtime / "installed-commit").read_text().strip(), self.new)
         self.assertEqual((Path(result["backup"]) / "old.txt").read_text(), "known-good")
+        for name in ("archive_inventory.py", "archive_ingest.py", "archive_transfer.py"):
+            self.assertEqual((self.runtime / name).read_bytes(), (self.candidate / "scripts" / name).read_bytes())
+
+    def test_archive_import_failure_does_not_stop_worker(self):
+        bad = self.candidate / "scripts/archive_ingest.py"
+        raw = b"import missing_archive_dependency\n"
+        bad.write_bytes(raw)
+        manifest = self.candidate / "manifest.json"
+        parsed = json.loads(manifest.read_text())
+        parsed["files"]["scripts/archive_ingest.py"] = hashlib.sha256(raw).hexdigest()
+        manifest.write_text(json.dumps(parsed))
+        with patch.object(a, "ctl") as ctl:
+            with self.assertRaises(subprocess.CalledProcessError):
+                a.activate(self.root, self.new)
+        ctl.assert_called_once_with("is-active", a.TIMER)
+        self.assertEqual((self.runtime / "installed-commit").read_text(), self.old)
 
     def test_failed_probe_restores_runtime(self):
         with patch.object(a, "ctl") as ctl, patch.object(a, "probe", side_effect=RuntimeError("probe")):

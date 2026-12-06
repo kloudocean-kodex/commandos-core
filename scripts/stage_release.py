@@ -10,11 +10,14 @@ import subprocess
 import sys
 import tempfile
 
-FILES = ("scripts/nexus_worker.py", "scripts/oci_discovery.py",
-         "scripts/capability_catalog.py", "scripts/resource_headroom.py",
-         "scripts/execution_router.py", "scripts/integration_demo.py",
-         "scripts/vision_fixture.py", "scripts/drive_inventory.py", "tests/test_drive_inventory.py", "scripts/stage_release.py",
-         "scripts/activate_release.py", "tests/test_stage_release.py",
+RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
+           "resource_headroom.py", "execution_router.py", "integration_demo.py",
+           "vision_fixture.py", "drive_inventory.py", "archive_inventory.py",
+           "archive_transfer.py", "archive_ingest.py")
+FILES = tuple("scripts/" + name for name in RUNTIME) + (
+         "scripts/stage_release.py", "scripts/activate_release.py",
+         "tests/test_drive_inventory.py", "tests/test_archive_inventory.py",
+         "tests/test_archive_ingest.py", "tests/test_stage_release.py",
          "tests/test_capability_catalog.py", "tests/test_resource_headroom.py",
          "tests/test_execution_router.py", "tests/test_integration_demo.py",
          "tests/test_activate_release.py", "tests/test_nexus_worker.py")

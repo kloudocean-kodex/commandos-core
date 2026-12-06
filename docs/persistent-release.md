@@ -18,3 +18,14 @@ Attest the current modules first. Keep the existing runtime approval unchanged d
 The command attests the replacement, checks the service, restarts the timer and rolls back the module exchange if verification fails. It keeps the same runtime marker. For an operator-initiated rollback, reverse the two reviewed revisions and run the same command. Preserve the backup and result until the next independent recovery test.
 
 If the maintenance process is killed before it can restart the timer, attest the live module directory against both reviewed revisions and check the transaction state. Confirm which complete revision is present, then run `systemctl --user start commandos-release.timer` and check its status. If neither revision attests, inspect the preserved exchange directory before starting the timer. The timer remains enabled through the maintenance window, including across a reboot.
+
+## Release the archive intake runtime
+
+The runtime package includes the owner-operated archive intake command and its transfer, inventory and Drive dependencies. Staging runs the archive tests from the packaged files. Activation imports the packaged command before stopping the current worker. The archive command uses a private source specification and working directory, and the public worker job interface stays fixed.
+
+1. Review the candidate on the configured release branch. Record the exact CI run and full candidate SHA, then obtain the protected environment approval for that SHA. Verify both against the current installed revision using the release evidence procedure.
+2. Confirm the release transaction is idle, the current runtime is healthy and its backup destination is available. Preserve a verified copy of the current runtime and private state using the existing backup policy before changing the target.
+3. Use the controller maintenance command with the previously attested controller SHA and the approved candidate SHA. Attest the four installed controller modules again against the candidate. The runtime marker must still be the previous SHA during this step.
+4. Apply the independently approved SHA through the existing local desired-revision mechanism and run the release service. Verify the installed marker, activated transaction, live timers, and fresh worker snapshot. Run `python3 ~/commandos/runtime/archive_ingest.py --help` to check the installed owner entry point. Use a separately authorized source for private archive verification.
+
+If activation is interrupted, the release controller reconciles the pending transaction using the previous runtime backup. Verify the returned runtime marker and the worker health before restarting maintenance. Keep the verified external backup as the recovery route for storage or host failures.

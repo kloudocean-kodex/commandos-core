@@ -13,11 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from stage_release import FILES
+from stage_release import FILES, RUNTIME
 
-RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
-           "resource_headroom.py", "execution_router.py", "integration_demo.py",
-           "vision_fixture.py", "drive_inventory.py")
 TIMER = "commandos-nexus.timer"
 SERVICE = "commandos-nexus.service"
 
@@ -88,7 +85,8 @@ def activate(root, commit):
                 p.write_bytes(raw)
                 p.chmod(0o700)
             (prepared / "installed-commit").write_text(commit + "\n")
-            subprocess.run([sys.executable, "-B", "-c", "from integration_demo import run_demo; run_demo()"],
+            smoke = "import archive_ingest; from integration_demo import run_demo; run_demo()"
+            subprocess.run([sys.executable, "-B", "-c", smoke],
                            cwd=prepared, check=True, timeout=30,
                            env={"PATH": os.defpath, "HOME": str(tmp), "LANG": "C.UTF-8"})
             try:
