@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from private_task_ledger import initialize as initialize_private_tasks
+
 ROOT = Path.home() / "commandos"
 TITLE = "CommandOS: task v2"
 MARKER = "<!-- commandos-task-v2 -->"
@@ -253,6 +255,7 @@ def main():
             return
         with sqlite3.connect(state / "worker.sqlite3") as db:
             db.execute("CREATE TABLE IF NOT EXISTS task_results (id TEXT PRIMARY KEY, number INTEGER, kind TEXT, status TEXT, finished TEXT, result TEXT, reported INTEGER)")
+            initialize_private_tasks(db)
             try:
                 run(db, state)
             except Exception as exc:

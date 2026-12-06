@@ -1,0 +1,225 @@
+"""Private TASK ENGINE state stored alongside the existing Nexus worker ledger."""
+
+from dataclasses import dataclass
+import re
+from uuid import uuid4
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS private_tasks (
+    task_id TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    employee TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    deadline INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 5),
+    status TEXT NOT NULL CHECK(status IN ('queued','leased','completed','failed','blocked')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at INTEGER NOT NULL,
+    lease_token TEXT,
+    lease_until INTEGER,
+    result_sha256 TEXT,
+    UNIQUE(tenant, task_id),
+    UNIQUE(tenant, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS private_task_dependencies (
+    tenant TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    depends_on TEXT NOT NULL CHECK(task_id <> depends_on),
+    PRIMARY KEY(tenant, task_id, depends_on),
+    FOREIGN KEY(tenant, task_id) REFERENCES private_tasks(tenant, task_id),
+    FOREIGN KEY(tenant, depends_on) REFERENCES private_tasks(tenant, task_id)
+);
+CREATE INDEX IF NOT EXISTS private_task_claims
+    ON private_tasks(tenant, employee, status, available_at, deadline);
+"""
+IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+LEASE_SECONDS = 900
+
+
+class TaskConflict(ValueError):
+    """A colliding request, unexpected dependency, or stale lease."""
+
+
+@dataclass(frozen=True)
+class Lease:
+    task_id: str
+    tenant: str
+    employee: str
+    operation: str
+    input_sha256: str
+    token: str
+    expires_at: int
+    attempt: int
+
+
+def initialize(db):
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript(SCHEMA)
+
+
+def checked(pattern, value):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError("Invalid task identifier or digest")
+    return value
+
+
+def check_time(now, future):
+    if type(now) is not int or type(future) is not int or not 0 <= now < future < 2**63:
+        raise ValueError("Use integer UTC seconds in ascending order")
+
+
+def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
+           now, deadline, max_attempts=3, dependencies=()):
+    for value in (tenant, employee, operation, idempotency_key):
+        checked(IDENTIFIER, value)
+    checked(DIGEST, input_sha256)
+    check_time(now, deadline)
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
+        raise ValueError("Use at most five attempts per task")
+    dependencies = tuple(sorted(set(checked(IDENTIFIER, value) for value in dependencies)))
+    binding = (employee, operation, input_sha256, deadline, max_attempts)
+    with db:
+        inserted = db.execute(
+            """INSERT INTO private_tasks
+               (task_id, tenant, idempotency_key, employee, operation, input_sha256, deadline,
+                max_attempts, status, available_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+               ON CONFLICT(tenant, idempotency_key) DO NOTHING RETURNING task_id""",
+            (uuid4().hex, tenant, idempotency_key, *binding, now),
+        ).fetchone()
+        if inserted:
+            task_id = inserted[0]
+            for dependency in dependencies:
+                if not db.execute("SELECT 1 FROM private_tasks WHERE tenant=? AND task_id=?",
+                                  (tenant, dependency)).fetchone():
+                    raise TaskConflict("Dependency is unavailable in this tenant")
+                db.execute("INSERT INTO private_task_dependencies VALUES (?, ?, ?)", (tenant, task_id, dependency))
+            return task_id
+        existing = db.execute(
+            """SELECT task_id, employee, operation, input_sha256, deadline, max_attempts
+               FROM private_tasks WHERE tenant=? AND idempotency_key=?""",
+            (tenant, idempotency_key),
+        ).fetchone()
+        prior = tuple(row[0] for row in db.execute(
+            """SELECT depends_on FROM private_task_dependencies WHERE tenant=? AND task_id=?
+               ORDER BY depends_on""", (tenant, existing[0]),
+        ))
+        if existing[1:] != binding or prior != dependencies:
+            raise TaskConflict("Idempotency key already binds different task input")
+        return existing[0]
+
+
+def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
+    for value in (tenant, employee, operation):
+        checked(IDENTIFIER, value)
+    if type(lease_seconds) is not int or not 1 <= lease_seconds <= LEASE_SECONDS:
+        raise ValueError("Lease duration out of bounds")
+    check_time(now, now + lease_seconds)
+    selector = (tenant, employee)
+    with db:
+        db.execute(
+            """UPDATE private_tasks SET status=CASE
+                     WHEN deadline<=? OR attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
+                   available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL, lease_until=NULL
+               WHERE tenant=? AND employee=? AND status='leased' AND lease_until<=?""",
+            (now, *selector, now),
+        )
+        db.execute(
+            """UPDATE private_tasks SET status='failed'
+               WHERE tenant=? AND employee=? AND status='queued' AND deadline<=?""",
+            (*selector, now),
+        )
+        db.execute(
+            """UPDATE private_tasks SET status='blocked'
+               WHERE tenant=? AND employee=? AND status='queued' AND EXISTS (
+                 SELECT 1 FROM private_task_dependencies d JOIN private_tasks p
+                   ON p.tenant=d.tenant AND p.task_id=d.depends_on
+                 WHERE d.tenant=private_tasks.tenant AND d.task_id=private_tasks.task_id
+                   AND p.status IN ('failed','blocked')
+               )""",
+            selector,
+        )
+        item = db.execute(
+            """UPDATE private_tasks SET status='leased', attempts=attempts+1,
+                  lease_token=?, lease_until=min(?, deadline)
+               WHERE task_id=(
+                 SELECT t.task_id FROM private_tasks t
+                 WHERE t.tenant=? AND t.employee=? AND t.operation=? AND t.status='queued'
+                   AND t.available_at<=? AND t.deadline>? AND t.attempts<t.max_attempts
+                   AND NOT EXISTS (
+                     SELECT 1 FROM private_task_dependencies d JOIN private_tasks p
+                       ON p.tenant=d.tenant AND p.task_id=d.depends_on
+                     WHERE d.tenant=t.tenant AND d.task_id=t.task_id AND p.status<>'completed'
+                   )
+                 ORDER BY t.available_at, t.deadline, t.task_id LIMIT 1
+               )
+               RETURNING task_id, tenant, employee, operation, input_sha256, lease_token, lease_until, attempts""",
+            (uuid4().hex, now + lease_seconds, *selector, operation, now, now),
+        ).fetchone()
+    return Lease(*item) if item else None
+
+
+def lease_binding(lease):
+    return lease.tenant, lease.employee, lease.operation, lease.task_id, lease.input_sha256, lease.token
+
+
+def heartbeat(db, lease, now, lease_seconds=60):
+    if type(lease_seconds) is not int or not 1 <= lease_seconds <= LEASE_SECONDS:
+        raise ValueError("Lease duration out of bounds")
+    check_time(now, now + lease_seconds)
+    with db:
+        updated = db.execute(
+            """UPDATE private_tasks SET lease_until=max(lease_until, min(deadline, ?))
+               WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND status='leased' AND lease_until>?
+               RETURNING lease_until""",
+            (now + lease_seconds, *lease_binding(lease), now),
+        ).fetchone()
+        if updated:
+            return updated[0]
+        raise TaskConflict("Lease is no longer current")
+
+
+def complete(db, lease, result_sha256, now):
+    checked(DIGEST, result_sha256)
+    with db:
+        updated = db.execute(
+            """UPDATE private_tasks SET status='completed', result_sha256=?, lease_until=NULL
+               WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND status='leased' AND lease_until>?""",
+            (result_sha256, *lease_binding(lease), now),
+        )
+        if updated.rowcount == 1:
+            return "completed"
+        duplicate = db.execute(
+            """SELECT result_sha256 FROM private_tasks
+               WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND status='completed'""",
+            lease_binding(lease),
+        ).fetchone()
+        if duplicate and duplicate[0] == result_sha256:
+            return "already_completed"
+        raise TaskConflict("Receipt conflicts or lease is no longer current")
+
+
+def fail(db, lease, now, *, retry=False):
+    if type(retry) is not bool:
+        raise ValueError("Explicit retry decision required")
+    with db:
+        updated = db.execute(
+            """UPDATE private_tasks SET
+                 status=CASE WHEN ? AND attempts<max_attempts AND ?+30*(1 << (attempts-1))<deadline
+                        THEN 'queued' ELSE 'failed' END,
+                 available_at=?+30*(1 << (attempts-1)), lease_token=NULL, lease_until=NULL
+               WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND status='leased' AND lease_until>?
+               RETURNING status""",
+            (retry, now, now, *lease_binding(lease), now),
+        ).fetchone()
+        if updated:
+            return updated[0]
+        raise TaskConflict("Lease is no longer current")

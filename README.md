@@ -27,3 +27,9 @@ Supported jobs: healthcheck, connectivity, inventory, dashboard-refresh, oci-dis
 ## Principles
 
 Deterministic execution first; model inference only for intelligence. Keep operational state and credentials separate from public source. No paid upgrades without owner approval. Provider inventory, quota monitoring, rollback, backup, and revocable integrations are tracked in the [provider capability standard](docs/provider-capability-standard.md) and [control architecture](https://github.com/kloudocean-kodex/commandos-control).
+
+## Private task state
+
+The TASK ENGINE foundation adds private task and dependency tables to the existing Nexus SQLite worker ledger. Existing public technical receipts stay in their original table. A trusted local broker supplies tenant, employee and authorized operation, plus opaque deduplication and input digest fields. Claims, heartbeats and completion are bound to that identity, task and lease. Completion receipts store a digest of independently verified evidence kept in private storage.
+
+The initial lease flow supports repeatable operations with bounded retries after worker interruption. A future caller must reconcile ambiguous side effects before retrying a mutation. The module performs no business actions and starts no network listener. Public GitHub issues remain restricted to existing allowlisted technical requests. Connecting a real employee requires an authenticated broker with tenant and capability enforcement and a private evidence route.
