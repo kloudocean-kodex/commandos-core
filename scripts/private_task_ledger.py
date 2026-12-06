@@ -16,11 +16,13 @@ CREATE TABLE IF NOT EXISTS private_tasks (
     deadline INTEGER NOT NULL,
     max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 5),
     status TEXT NOT NULL CHECK(status IN ('queued','leased','completed','failed','blocked')),
-    attempts INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND max_attempts),
     available_at INTEGER NOT NULL,
     lease_token TEXT,
+    lease_started_at INTEGER,
     lease_until INTEGER,
     result_sha256 TEXT,
+    completed_at INTEGER,
     UNIQUE(tenant, task_id),
     UNIQUE(tenant, idempotency_key)
 );
@@ -38,6 +40,8 @@ CREATE INDEX IF NOT EXISTS private_task_claims
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 LEASE_SECONDS = 900
+# Leave room for the maximum lease extension and retry backoff in SQLite integers.
+MAX_UTC_SECOND = (1 << 63) - 1 - LEASE_SECONDS
 
 
 class TaskConflict(ValueError):
@@ -67,9 +71,16 @@ def checked(pattern, value):
     return value
 
 
-def check_time(now, future):
-    if type(now) is not int or type(future) is not int or not 0 <= now < future < 2**63:
-        raise ValueError("Use integer UTC seconds in ascending order")
+def check_utc_second(value):
+    if type(value) is not int or not 0 <= value <= MAX_UTC_SECOND:
+        raise ValueError("Use bounded nonnegative integer UTC seconds")
+
+
+def lease_end(now, seconds):
+    check_utc_second(now)
+    if type(seconds) is not int or not 1 <= seconds <= LEASE_SECONDS:
+        raise ValueError("Lease duration out of bounds")
+    return now + seconds
 
 
 def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
@@ -77,7 +88,10 @@ def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
     for value in (tenant, employee, operation, idempotency_key):
         checked(IDENTIFIER, value)
     checked(DIGEST, input_sha256)
-    check_time(now, deadline)
+    check_utc_second(now)
+    check_utc_second(deadline)
+    if now >= deadline:
+        raise ValueError("Task deadline must be in the future")
     if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
         raise ValueError("Use at most five attempts per task")
     dependencies = tuple(sorted(set(checked(IDENTIFIER, value) for value in dependencies)))
@@ -116,15 +130,14 @@ def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
 def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
     for value in (tenant, employee, operation):
         checked(IDENTIFIER, value)
-    if type(lease_seconds) is not int or not 1 <= lease_seconds <= LEASE_SECONDS:
-        raise ValueError("Lease duration out of bounds")
-    check_time(now, now + lease_seconds)
+    expires = lease_end(now, lease_seconds)
     selector = (tenant, employee)
     with db:
         db.execute(
             """UPDATE private_tasks SET status=CASE
                      WHEN deadline<=? OR attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
-                   available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL, lease_until=NULL
+                   available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL,
+                   lease_started_at=NULL, lease_until=NULL
                WHERE tenant=? AND employee=? AND status='leased' AND lease_until<=?""",
             (now, *selector, now),
         )
@@ -145,7 +158,7 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
         )
         item = db.execute(
             """UPDATE private_tasks SET status='leased', attempts=attempts+1,
-                  lease_token=?, lease_until=min(?, deadline)
+                  lease_token=?, lease_started_at=?, lease_until=min(?, deadline)
                WHERE task_id=(
                  SELECT t.task_id FROM private_tasks t
                  WHERE t.tenant=? AND t.employee=? AND t.operation=? AND t.status='queued'
@@ -158,7 +171,7 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
                  ORDER BY t.available_at, t.deadline, t.task_id LIMIT 1
                )
                RETURNING task_id, tenant, employee, operation, input_sha256, lease_token, lease_until, attempts""",
-            (uuid4().hex, now + lease_seconds, *selector, operation, now, now),
+            (uuid4().hex, now, expires, *selector, operation, now, now),
         ).fetchone()
     return Lease(*item) if item else None
 
@@ -168,16 +181,14 @@ def lease_binding(lease):
 
 
 def heartbeat(db, lease, now, lease_seconds=60):
-    if type(lease_seconds) is not int or not 1 <= lease_seconds <= LEASE_SECONDS:
-        raise ValueError("Lease duration out of bounds")
-    check_time(now, now + lease_seconds)
+    expires = lease_end(now, lease_seconds)
     with db:
         updated = db.execute(
             """UPDATE private_tasks SET lease_until=max(lease_until, min(deadline, ?))
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
-                 AND status='leased' AND lease_until>?
+                 AND status='leased' AND lease_started_at<=? AND lease_until>?
                RETURNING lease_until""",
-            (now + lease_seconds, *lease_binding(lease), now),
+            (expires, *lease_binding(lease), now, now),
         ).fetchone()
         if updated:
             return updated[0]
@@ -186,20 +197,21 @@ def heartbeat(db, lease, now, lease_seconds=60):
 
 def complete(db, lease, result_sha256, now):
     checked(DIGEST, result_sha256)
+    check_utc_second(now)
     with db:
         updated = db.execute(
-            """UPDATE private_tasks SET status='completed', result_sha256=?, lease_until=NULL
+            """UPDATE private_tasks SET status='completed', result_sha256=?, completed_at=?, lease_until=NULL
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
-                 AND status='leased' AND lease_until>?""",
-            (result_sha256, *lease_binding(lease), now),
+                 AND status='leased' AND lease_started_at<=? AND lease_until>?""",
+            (result_sha256, now, *lease_binding(lease), now, now),
         )
         if updated.rowcount == 1:
             return "completed"
         duplicate = db.execute(
             """SELECT result_sha256 FROM private_tasks
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
-                 AND status='completed'""",
-            lease_binding(lease),
+                 AND status='completed' AND completed_at<=?""",
+            (*lease_binding(lease), now),
         ).fetchone()
         if duplicate and duplicate[0] == result_sha256:
             return "already_completed"
@@ -207,6 +219,7 @@ def complete(db, lease, result_sha256, now):
 
 
 def fail(db, lease, now, *, retry=False):
+    check_utc_second(now)
     if type(retry) is not bool:
         raise ValueError("Explicit retry decision required")
     with db:
@@ -214,11 +227,12 @@ def fail(db, lease, now, *, retry=False):
             """UPDATE private_tasks SET
                  status=CASE WHEN ? AND attempts<max_attempts AND ?+30*(1 << (attempts-1))<deadline
                         THEN 'queued' ELSE 'failed' END,
-                 available_at=?+30*(1 << (attempts-1)), lease_token=NULL, lease_until=NULL
+                 available_at=?+30*(1 << (attempts-1)), lease_token=NULL,
+                 lease_started_at=NULL, lease_until=NULL
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
-                 AND status='leased' AND lease_until>?
+                 AND status='leased' AND lease_started_at<=? AND lease_until>?
                RETURNING status""",
-            (retry, now, now, *lease_binding(lease), now),
+            (retry, now, now, *lease_binding(lease), now, now),
         ).fetchone()
         if updated:
             return updated[0]

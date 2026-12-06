@@ -130,3 +130,40 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(ledger.fail(self.db, lease, 101, retry=True), "queued")
         self.assertIsNone(self.claim(now=130))
         self.assertEqual(self.claim(now=131).attempt, 2)
+
+    def test_every_api_rejects_invalid_clock_and_lease_actions_reject_stale_clock(self):
+        self.submit()
+        lease = self.claim()
+        for now in (-1, 101.5, True, "101", ledger.MAX_UTC_SECOND + 1):
+            with self.subTest(now=now):
+                for run in (
+                    lambda: self.submit("bad-time", now=now),
+                    lambda: self.claim(now=now),
+                    lambda: ledger.heartbeat(self.db, lease, now),
+                    lambda: ledger.complete(self.db, lease, "e"*64, now),
+                    lambda: ledger.fail(self.db, lease, now, retry=True),
+                ):
+                    with self.assertRaisesRegex(ValueError, "bounded nonnegative"):
+                        run()
+        for run in (lambda: ledger.heartbeat(self.db, lease, 99),
+                    lambda: ledger.complete(self.db, lease, "e"*64, 99),
+                    lambda: ledger.fail(self.db, lease, 99, retry=True)):
+            with self.assertRaises(ledger.TaskConflict):
+                run()
+        self.assertEqual(ledger.complete(self.db, lease, "e"*64, 102), "completed")
+        with self.assertRaises(ledger.TaskConflict):
+            ledger.complete(self.db, lease, "e"*64, 101)
+        self.assertEqual(ledger.complete(self.db, lease, "e"*64, 103), "already_completed")
+
+    def test_maximum_utc_second_keeps_backoff_arithmetic_integral(self):
+        now = ledger.MAX_UTC_SECOND - 1
+        task_id = self.submit(now=now, deadline=ledger.MAX_UTC_SECOND)
+        lease = self.claim(now=now, lease_seconds=ledger.LEASE_SECONDS)
+        self.assertEqual(lease.expires_at, ledger.MAX_UTC_SECOND)
+        self.assertEqual(ledger.heartbeat(self.db, lease, now, ledger.LEASE_SECONDS), ledger.MAX_UTC_SECOND)
+        self.assertEqual(ledger.fail(self.db, lease, now, retry=True), "failed")
+        self.assertEqual(
+            self.db.execute("SELECT available_at, typeof(available_at) FROM private_tasks WHERE task_id=?",
+                            (task_id,)).fetchone(),
+            (now + 30, "integer"),
+        )
