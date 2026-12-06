@@ -41,6 +41,18 @@ CREATE TABLE IF NOT EXISTS private_task_replay_guards (
     nonce_sha256 TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS private_task_attempts (
+    tenant TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 5),
+    claimed_at INTEGER NOT NULL,
+    observed_closed_at INTEGER,
+    state TEXT NOT NULL CHECK(state IN ('leased','expired','retry_queued','failed','completed')),
+    execution_provider TEXT,
+    evidence_sha256 TEXT,
+    PRIMARY KEY(tenant, task_id, attempt),
+    FOREIGN KEY(tenant, task_id) REFERENCES private_tasks(tenant, task_id)
+);
 """
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -154,6 +166,15 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60, task_id=Non
     selector = (tenant, employee, operation, task_id, task_id)
     with transaction(db):
         db.execute(
+            """UPDATE private_task_attempts SET state='expired', observed_closed_at=?
+               WHERE state='leased' AND (tenant, task_id, attempt) IN (
+                 SELECT tenant, task_id, attempts FROM private_tasks
+                 WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
+                   AND status='leased' AND lease_until<=?
+               )""",
+            (now, *selector, now),
+        )
+        db.execute(
             """UPDATE private_tasks SET status=CASE
                      WHEN deadline<=? OR attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
                    available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL,
@@ -197,11 +218,20 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60, task_id=Non
                RETURNING task_id, tenant, employee, operation, input_sha256, lease_token, lease_until, attempts""",
             (uuid4().hex, now, expires, *selector, now, now),
         ).fetchone()
-    return Lease(*item) if item else None
+        if item is None:
+            return None
+        lease = Lease(*item)
+        db.execute(
+            """INSERT INTO private_task_attempts(tenant, task_id, attempt, claimed_at, state)
+               VALUES (?, ?, ?, ?, 'leased')""",
+            (lease.tenant, lease.task_id, lease.attempt, now),
+        )
+        return lease
 
 
 def lease_binding(lease):
-    return lease.tenant, lease.employee, lease.operation, lease.task_id, lease.input_sha256, lease.token
+    return (lease.tenant, lease.employee, lease.operation, lease.task_id, lease.input_sha256,
+            lease.token, lease.attempt)
 
 
 def heartbeat(db, lease, now, lease_seconds=60):
@@ -210,6 +240,7 @@ def heartbeat(db, lease, now, lease_seconds=60):
         updated = db.execute(
             """UPDATE private_tasks SET lease_until=max(lease_until, min(deadline, ?))
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND attempts=?
                  AND status='leased' AND lease_started_at<=? AND lease_until>?
                RETURNING lease_until""",
             (expires, *lease_binding(lease), now, now),
@@ -219,21 +250,33 @@ def heartbeat(db, lease, now, lease_seconds=60):
         raise TaskConflict("Lease is no longer current")
 
 
-def complete(db, lease, result_sha256, now):
+def complete(db, lease, result_sha256, now, *, execution_provider=None, evidence_sha256=None):
     checked(DIGEST, result_sha256)
     check_utc_second(now)
+    if execution_provider is not None:
+        checked(IDENTIFIER, execution_provider)
+    if evidence_sha256 is not None:
+        checked(DIGEST, evidence_sha256)
     with transaction(db):
         updated = db.execute(
             """UPDATE private_tasks SET status='completed', result_sha256=?, completed_at=?, lease_until=NULL
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND attempts=?
                  AND status='leased' AND lease_started_at<=? AND lease_until>?""",
             (result_sha256, now, *lease_binding(lease), now, now),
         )
         if updated.rowcount == 1:
+            db.execute(
+                """UPDATE private_task_attempts SET state='completed', observed_closed_at=?,
+                       execution_provider=?, evidence_sha256=?
+                   WHERE tenant=? AND task_id=? AND attempt=? AND state='leased'""",
+                (now, execution_provider, evidence_sha256, lease.tenant, lease.task_id, lease.attempt),
+            )
             return "completed"
         duplicate = db.execute(
             """SELECT result_sha256 FROM private_tasks
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND attempts=?
                  AND status='completed' AND completed_at<=?""",
             (*lease_binding(lease), now),
         ).fetchone()
@@ -254,11 +297,18 @@ def fail(db, lease, now, *, retry=False):
                  available_at=?+30*(1 << (attempts-1)), lease_token=NULL,
                  lease_started_at=NULL, lease_until=NULL
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
+                 AND attempts=?
                  AND status='leased' AND lease_started_at<=? AND lease_until>?
                RETURNING status""",
             (retry, now, now, *lease_binding(lease), now, now),
         ).fetchone()
         if updated:
+            db.execute(
+                """UPDATE private_task_attempts SET state=?, observed_closed_at=?
+                   WHERE tenant=? AND task_id=? AND attempt=? AND state='leased'""",
+                ("retry_queued" if updated[0] == "queued" else "failed", now,
+                 lease.tenant, lease.task_id, lease.attempt),
+            )
             return updated[0]
         raise TaskConflict("Lease is no longer current")
 
@@ -269,6 +319,19 @@ def completed_receipt(db, *, tenant, employee, operation, task_id):
            WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND status='completed'""",
         (tenant, employee, operation, task_id),
     ).fetchone()
+
+
+def attempt_history(db, *, tenant, employee, operation, task_id):
+    """Read the scoped ledger observations without inventing provider runtime telemetry."""
+    return db.execute(
+        """SELECT a.attempt, a.claimed_at, a.observed_closed_at, a.state,
+                  a.execution_provider, a.evidence_sha256
+           FROM private_task_attempts a JOIN private_tasks t
+             ON t.tenant=a.tenant AND t.task_id=a.task_id
+           WHERE t.tenant=? AND t.employee=? AND t.operation=? AND t.task_id=?
+           ORDER BY a.attempt""",
+        (tenant, employee, operation, task_id),
+    ).fetchall()
 
 
 def reserve_replay_guard(db, nonce_sha256, expires_at):

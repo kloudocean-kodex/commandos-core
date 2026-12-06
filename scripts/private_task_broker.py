@@ -102,7 +102,9 @@ def close_verified(db, grant, result):
     lease = ledger.claim(db, **identity, task_id=task_id, now=now)
     if lease is None:
         raise ledger.TaskConflict("Native task is currently unavailable")
-    status = ledger.complete(db, lease, result, int(time.time()))
+    status = ledger.complete(db, lease, result, int(time.time()),
+                             execution_provider=grant["provider"],
+                             evidence_sha256=grant["evidence_sha256"])
     return {"task_id": task_id, "status": status, "attempt": lease.attempt}
 
 

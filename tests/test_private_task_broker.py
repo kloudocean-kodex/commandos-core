@@ -63,6 +63,12 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.read_tasks(), [(first["task_id"], "demo-tenant", "completed", 1, "b" * 64)])
         with closing(sqlite3.connect(self.worker)) as db:
             self.assertEqual(db.execute("SELECT * FROM task_results").fetchall(), [("local-fixture", "passed")])
+            history = ledger.attempt_history(db, **self.identity, task_id=first["task_id"])
+        self.assertEqual(len(history), 1)
+        attempt, claimed_at, reconciled_at, state, provider, evidence_digest = history[0]
+        self.assertEqual((attempt, state, provider, evidence_digest),
+                         (1, "completed", "grok-bot", hashlib.sha256(self.evidence.read_bytes()).hexdigest()))
+        self.assertLessEqual(claimed_at, reconciled_at)
 
     def test_owner_scope_cannot_be_changed_by_evidence(self):
         for changed in ({"tenant": "foreign"}, {"employee": "other"}, {"operation": "different"},

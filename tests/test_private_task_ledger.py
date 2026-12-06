@@ -70,7 +70,7 @@ class LedgerTests(unittest.TestCase):
         self.assertIsNone(self.claim(operation="different.operation"))
         lease = self.claim()
         for change in ({"tenant":"other"}, {"employee":"wrong"}, {"operation":"other"},
-                       {"input_sha256":"b"*64}, {"token":"forged"}):
+                       {"input_sha256":"b"*64}, {"token":"forged"}, {"attempt":2}):
             misbound = replace(lease, **change)
             with self.assertRaises(ledger.TaskConflict):
                 ledger.heartbeat(self.db, misbound, 102)
@@ -99,6 +99,19 @@ class LedgerTests(unittest.TestCase):
                 ledger.complete(restarted, old, "c"*64, 141)
             self.assertEqual(ledger.fail(restarted, fresh, 141, retry=True), "failed")
             self.assertIsNone(self.claim(now=999))
+            scope = dict(tenant=old.tenant, employee=old.employee, operation=old.operation, task_id=task_id)
+            self.assertEqual(ledger.attempt_history(restarted, **scope),
+                             [(1, 100, 110, "expired", None, None), (2, 140, 141, "failed", None, None)])
+            self.assertEqual(ledger.attempt_history(restarted, **{**scope, "tenant": "outside"}), [])
+
+    def test_additive_history_does_not_create_observations_for_pre_upgrade_lease(self):
+        task_id = self.submit()
+        lease = self.claim()
+        self.db.execute("DROP TABLE private_task_attempts")
+        ledger.initialize(self.db)
+        self.assertEqual(ledger.complete(self.db, lease, "e"*64, 101), "completed")
+        self.assertEqual(ledger.attempt_history(self.db, tenant=lease.tenant, employee=lease.employee,
+                                                operation=lease.operation, task_id=task_id), [])
 
     def test_dependency_stays_within_tenant_and_gates_claim(self):
         prerequisite = self.submit("pre", employee="prerequisite-owner")
