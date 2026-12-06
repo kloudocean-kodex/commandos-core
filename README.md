@@ -44,3 +44,20 @@ python3 scripts/private_task_broker.py --database /private/state/worker.sqlite3 
 ~~~
 
 The command opens an existing initialized worker database, derives identity from the owner grant, and records the pinned handoff and receipt in one transaction using the local clock. Its output contains only the opaque task ID, attempt and status. Running it again with the same verified evidence does not claim or close the task again. The command reconciles an already-completed native handoff. It does not authenticate a remote provider, dispatch work or create a database.
+
+### Authenticated local receipt intake
+
+The stdin adapter adds an Ed25519 caller check around the same owner-verified receipt path. It accepts already-verified handoffs only. Use the existing owner grant and evidence files above and a separate owner-only caller grant with exactly the following fields.
+
+| Input | Fields |
+| --- | --- |
+| Caller grant | `version` is integer 1. Supply opaque `issuer`, `audience`, `tenant`, `employee`, `operation`, `provider`, an `expires_at` UTC Unix second, `public_key` as padded standard base64 Ed25519 SPKI DER, and `key_id` as the lowercase SHA-256 of those DER bytes. |
+| Signed request | Carry `version`, `issuer`, `audience`, `key_id`, `provider`, `tenant`, `employee` and `operation` identical to the caller grant. Carry `native_ref`, `input_sha256` and `evidence_sha256` identical to the owner handoff grant. Include `issued_at` and `expires_at` UTC Unix seconds and a fresh random 32-character lowercase hexadecimal `nonce`. Sign the ASCII bytes of `CommandOS private task receipt v1\n` (literal newline), then the compact, ASCII-escaped JSON object excluding `signature` with keys sorted lexically and separators comma and colon. Add the Ed25519 signature as padded standard base64 in `signature`. |
+
+~~~bash
+python3 scripts/private_task_transport.py --database /private/state/worker.sqlite3 \
+  --caller-grant /private/caller.json --grant /private/grant.json --evidence /private/evidence.json \
+  < /private/signed-receipt.json
+~~~
+
+Keep the signing key with the authorized bridge caller. The verifier uses the existing system OpenSSL and stores only a hashed nonce and expiry next to the ledger's opaque task evidence. Requests may live for at most 300 seconds and cannot outlive either owner grant. Reuse of a nonce with the same public key is rejected. A fresh authenticated delivery of a matching receipt returns the existing task without another closure. The adapter starts no listener and installs no provider credentials. An authorized bridge and owner-managed caller grants are required before a real sender can use it. [OpenSSL Ed25519 verification](https://docs.openssl.org/3.3/man1/openssl-pkeyutl/#ed25519-and-ed448-algorithms)

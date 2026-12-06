@@ -35,17 +35,21 @@ def unique_fields(pairs):
     return values
 
 
-def read_metadata(path, expected_fields):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        private(os.fstat(stream.fileno()), stat.S_ISREG)
-        raw = stream.read(METADATA_LIMIT + 1)
+def parse_metadata(raw, expected_fields):
     if len(raw) > METADATA_LIMIT:
         raise ledger.TaskConflict("Broker metadata exceeds its size limit")
     data = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(data, dict) or data.keys() != expected_fields:
         raise ledger.TaskConflict("Broker metadata schema mismatch")
-    return data, hashlib.sha256(raw).hexdigest()
+    return data
+
+
+def read_metadata(path, expected_fields):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        private(os.fstat(stream.fileno()), stat.S_ISREG)
+        raw = stream.read(METADATA_LIMIT + 1)
+    return parse_metadata(raw, expected_fields), hashlib.sha256(raw).hexdigest()
 
 
 def read_handoff(grant_path, evidence_path):
@@ -79,28 +83,33 @@ def connect_existing(database):
     return closing(db)
 
 
-def submit_verified(database, grant_path, evidence_path):
-    grant, result = read_handoff(grant_path, evidence_path)
+def close_verified(db, grant, result):
+    """Close previously verified evidence in an existing ledger transaction."""
     identity = {key: grant[key] for key in ("tenant", "employee", "operation")}
     native = hashlib.sha256((grant["provider"] + "/" + grant["native_ref"]).encode("ascii")).hexdigest()
     now = int(time.time())
     if now >= grant["expires_at"]:
         raise ledger.TaskConflict("Owner grant expired")
 
-    with connect_existing(database) as db, ledger.transaction(db):
-        task_id = ledger.submit(db, **identity, idempotency_key="native:" + native,
-                                input_sha256=grant["input_sha256"], now=now, deadline=grant["expires_at"])
-        receipt = ledger.completed_receipt(db, **identity, task_id=task_id)
-        if receipt:
-            if now < receipt[2] or not hmac.compare_digest(receipt[0], result):
-                raise ledger.TaskConflict("Native handoff receipt mismatch")
-            return {"task_id": task_id, "status": "already_completed", "attempt": receipt[1]}
+    task_id = ledger.submit(db, **identity, idempotency_key="native:" + native,
+                            input_sha256=grant["input_sha256"], now=now, deadline=grant["expires_at"])
+    receipt = ledger.completed_receipt(db, **identity, task_id=task_id)
+    if receipt:
+        if now < receipt[2] or not hmac.compare_digest(receipt[0], result):
+            raise ledger.TaskConflict("Native handoff receipt mismatch")
+        return {"task_id": task_id, "status": "already_completed", "attempt": receipt[1]}
 
-        lease = ledger.claim(db, **identity, task_id=task_id, now=now)
-        if lease is None:
-            raise ledger.TaskConflict("Native task is currently unavailable")
-        status = ledger.complete(db, lease, result, int(time.time()))
-        return {"task_id": task_id, "status": status, "attempt": lease.attempt}
+    lease = ledger.claim(db, **identity, task_id=task_id, now=now)
+    if lease is None:
+        raise ledger.TaskConflict("Native task is currently unavailable")
+    status = ledger.complete(db, lease, result, int(time.time()))
+    return {"task_id": task_id, "status": status, "attempt": lease.attempt}
+
+
+def submit_verified(database, grant_path, evidence_path):
+    grant, result = read_handoff(grant_path, evidence_path)
+    with connect_existing(database) as db, ledger.transaction(db):
+        return close_verified(db, grant, result)
 
 
 def main():

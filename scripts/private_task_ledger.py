@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS private_task_dependencies (
 );
 CREATE INDEX IF NOT EXISTS private_task_claims
     ON private_tasks(tenant, employee, status, available_at, deadline);
+CREATE TABLE IF NOT EXISTS private_task_replay_guards (
+    nonce_sha256 TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
 """
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -265,3 +269,16 @@ def completed_receipt(db, *, tenant, employee, operation, task_id):
            WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND status='completed'""",
         (tenant, employee, operation, task_id),
     ).fetchone()
+
+
+def reserve_replay_guard(db, nonce_sha256, expires_at):
+    """Reserve a verified request in the caller's receipt transaction."""
+    checked(DIGEST, nonce_sha256)
+    check_utc_second(expires_at)
+    result = db.execute(
+        """INSERT INTO private_task_replay_guards VALUES (?, ?)
+           ON CONFLICT(nonce_sha256) DO NOTHING""",
+        (nonce_sha256, expires_at),
+    )
+    if result.rowcount != 1:
+        raise TaskConflict("Signed request was already used")
