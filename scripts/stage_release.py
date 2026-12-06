@@ -12,12 +12,14 @@ import tempfile
 
 RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
            "resource_headroom.py", "execution_router.py", "integration_demo.py",
-           "vision_fixture.py", "drive_inventory.py", "archive_inventory.py", "private_task_ledger.py",
+           "vision_fixture.py", "drive_inventory.py", "archive_inventory.py",
+           "private_task_ledger.py", "private_task_broker.py",
            "archive_transfer.py", "archive_ingest.py")
 FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "scripts/stage_release.py", "scripts/activate_release.py",
          "tests/test_drive_inventory.py", "tests/test_archive_inventory.py",
-         "tests/test_archive_ingest.py", "tests/test_private_task_ledger.py", "tests/test_stage_release.py",
+         "tests/test_archive_ingest.py", "tests/test_private_task_ledger.py", "tests/test_private_task_broker.py",
+         "tests/test_stage_release.py",
          "tests/test_capability_catalog.py", "tests/test_resource_headroom.py",
          "tests/test_execution_router.py", "tests/test_integration_demo.py",
          "tests/test_activate_release.py", "tests/test_nexus_worker.py")

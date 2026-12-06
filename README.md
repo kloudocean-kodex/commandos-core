@@ -35,3 +35,12 @@ The TASK ENGINE foundation adds private task and dependency tables to the existi
 An authenticated transport must derive tenant, employee and authorized operation from server-verified grants and supply UTC seconds from its own trusted clock. Treat request-supplied tenant or worker identifiers, task IDs, and timestamps as untrusted. A task ID is not an access grant. Verify private evidence through the same tenant scope before recording its digest.
 
 The initial lease flow supports repeatable operations with bounded retries after worker interruption. A future caller must reconcile ambiguous side effects before retrying a mutation. The module performs no business actions and starts no network listener. Public GitHub issues remain restricted to existing allowlisted technical requests. Connecting a real employee requires an authenticated broker with tenant and capability enforcement and a private evidence route.
+
+An owner can reconcile one already-verified Grok handoff with the local broker. The two input files must be owner-only JSON. Both carry exactly the same `provider` (`grok-bot`), opaque `native_ref`, `tenant`, `employee`, `operation` and `input_sha256`. The sanitized evidence additionally carries `result_sha256`. The grant additionally carries `evidence_sha256`, the SHA-256 of the exact evidence file bytes, and an `expires_at` UTC Unix second. Create the grant only after independently verifying the native handoff and result. Keep raw client content in the existing private evidence source.
+
+~~~bash
+python3 scripts/private_task_broker.py --database /private/state/worker.sqlite3 \
+  --grant /private/grant.json --evidence /private/evidence.json
+~~~
+
+The command opens an existing initialized worker database, derives identity from the owner grant, and records the pinned handoff and receipt in one transaction using the local clock. Its output contains only the opaque task ID, attempt and status. Running it again with the same verified evidence does not claim or close the task again. The command reconciles an already-completed native handoff. It does not authenticate a remote provider, dispatch work or create a database.

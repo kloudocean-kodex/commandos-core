@@ -1,5 +1,6 @@
 """Private TASK ENGINE state stored alongside the existing Nexus worker ledger."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import re
 from uuid import uuid4
@@ -65,6 +66,19 @@ def initialize(db):
     db.executescript(SCHEMA)
 
 
+@contextmanager
+def transaction(db):
+    """Allow a broker to commit several ledger actions as one transaction."""
+    db.execute("SAVEPOINT private_task_ledger")
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK TO SAVEPOINT private_task_ledger")
+        raise
+    finally:
+        db.execute("RELEASE SAVEPOINT private_task_ledger")
+
+
 def checked(pattern, value):
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise ValueError("Invalid task identifier or digest")
@@ -96,7 +110,7 @@ def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
         raise ValueError("Use at most five attempts per task")
     dependencies = tuple(sorted(set(checked(IDENTIFIER, value) for value in dependencies)))
     binding = (employee, operation, input_sha256, deadline, max_attempts)
-    with db:
+    with transaction(db):
         inserted = db.execute(
             """INSERT INTO private_tasks
                (task_id, tenant, idempotency_key, employee, operation, input_sha256, deadline,
@@ -127,28 +141,33 @@ def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
         return existing[0]
 
 
-def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
+def claim(db, *, tenant, employee, operation, now, lease_seconds=60, task_id=None):
     for value in (tenant, employee, operation):
         checked(IDENTIFIER, value)
     expires = lease_end(now, lease_seconds)
-    selector = (tenant, employee)
-    with db:
+    if task_id is not None:
+        checked(IDENTIFIER, task_id)
+    selector = (tenant, employee, operation, task_id, task_id)
+    with transaction(db):
         db.execute(
             """UPDATE private_tasks SET status=CASE
                      WHEN deadline<=? OR attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
                    available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL,
                    lease_started_at=NULL, lease_until=NULL
-               WHERE tenant=? AND employee=? AND status='leased' AND lease_until<=?""",
+               WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
+                 AND status='leased' AND lease_until<=?""",
             (now, *selector, now),
         )
         db.execute(
             """UPDATE private_tasks SET status='failed'
-               WHERE tenant=? AND employee=? AND status='queued' AND deadline<=?""",
+               WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
+                 AND status='queued' AND deadline<=?""",
             (*selector, now),
         )
         db.execute(
             """UPDATE private_tasks SET status='blocked'
-               WHERE tenant=? AND employee=? AND status='queued' AND EXISTS (
+               WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
+                 AND status='queued' AND EXISTS (
                  SELECT 1 FROM private_task_dependencies d JOIN private_tasks p
                    ON p.tenant=d.tenant AND p.task_id=d.depends_on
                  WHERE d.tenant=private_tasks.tenant AND d.task_id=private_tasks.task_id
@@ -161,7 +180,8 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
                   lease_token=?, lease_started_at=?, lease_until=min(?, deadline)
                WHERE task_id=(
                  SELECT t.task_id FROM private_tasks t
-                 WHERE t.tenant=? AND t.employee=? AND t.operation=? AND t.status='queued'
+                 WHERE t.tenant=? AND t.employee=? AND t.operation=? AND (? IS NULL OR t.task_id=?)
+                   AND t.status='queued'
                    AND t.available_at<=? AND t.deadline>? AND t.attempts<t.max_attempts
                    AND NOT EXISTS (
                      SELECT 1 FROM private_task_dependencies d JOIN private_tasks p
@@ -171,7 +191,7 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60):
                  ORDER BY t.available_at, t.deadline, t.task_id LIMIT 1
                )
                RETURNING task_id, tenant, employee, operation, input_sha256, lease_token, lease_until, attempts""",
-            (uuid4().hex, now, expires, *selector, operation, now, now),
+            (uuid4().hex, now, expires, *selector, now, now),
         ).fetchone()
     return Lease(*item) if item else None
 
@@ -182,7 +202,7 @@ def lease_binding(lease):
 
 def heartbeat(db, lease, now, lease_seconds=60):
     expires = lease_end(now, lease_seconds)
-    with db:
+    with transaction(db):
         updated = db.execute(
             """UPDATE private_tasks SET lease_until=max(lease_until, min(deadline, ?))
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
@@ -198,7 +218,7 @@ def heartbeat(db, lease, now, lease_seconds=60):
 def complete(db, lease, result_sha256, now):
     checked(DIGEST, result_sha256)
     check_utc_second(now)
-    with db:
+    with transaction(db):
         updated = db.execute(
             """UPDATE private_tasks SET status='completed', result_sha256=?, completed_at=?, lease_until=NULL
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
@@ -222,7 +242,7 @@ def fail(db, lease, now, *, retry=False):
     check_utc_second(now)
     if type(retry) is not bool:
         raise ValueError("Explicit retry decision required")
-    with db:
+    with transaction(db):
         updated = db.execute(
             """UPDATE private_tasks SET
                  status=CASE WHEN ? AND attempts<max_attempts AND ?+30*(1 << (attempts-1))<deadline
@@ -237,3 +257,11 @@ def fail(db, lease, now, *, retry=False):
         if updated:
             return updated[0]
         raise TaskConflict("Lease is no longer current")
+
+
+def completed_receipt(db, *, tenant, employee, operation, task_id):
+    return db.execute(
+        """SELECT result_sha256, attempts, completed_at FROM private_tasks
+           WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND status='completed'""",
+        (tenant, employee, operation, task_id),
+    ).fetchone()
