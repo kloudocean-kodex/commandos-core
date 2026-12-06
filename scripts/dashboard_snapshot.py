@@ -309,12 +309,23 @@ def write_daily_report(root, *, now):
             raise ValueError("invalid existing daily report")
         return "already-recorded"
 
+    report = daily_evidence(root, now=now)
+    if report is None:
+        return "awaiting-current-heartbeat"
+    _atomic_snapshot(state, report, report_name)
+    return "recorded"
+
+
+def daily_evidence(root, *, now):
+    """Read current inputs for the daily report and its local inference step."""
+    check_utc_second(now)
+    state = Path(root) / "state"
     snapshot = json.loads(_read_private(state / "dashboard-snapshot.json", 64000))
     heartbeat = snapshot.get("heartbeat") or {}
     revision = _commit(Path(root))
     observed = oci.utc_time(heartbeat.get("last_heartbeat_at"))
     if revision is None or snapshot.get("installed_commit") != revision or heartbeat.get("stale") is not False or observed is None:
-        return "awaiting-current-heartbeat"
+        return None
     start = max(0, (now // 300 - 287) * 300)
     with _connect(state / "worker.sqlite3") as db:
         rows = db.execute("SELECT t.idempotency_key, a.execution_provider, e.status, e.ended_at "
@@ -333,15 +344,14 @@ def write_daily_report(root, *, now):
             slot = ended - ended % 300
             if key == f"nexus.heartbeat:{slot}":
                 slots.add(slot)
-    report = {"schema_version": 1, "report_date_ist": str(day), "generated_at": _utc(now),
+    day = (_at(now) + timedelta(hours=5, minutes=30)).date()
+    return {"schema_version": 1, "report_date_ist": str(day), "generated_at": _utc(now),
               "installed_commit": revision, "window_start": _utc(start),
               "scheduled_heartbeat_slots": (now - start) // 300 + 1,
               "observed_successful_slots": len(slots), "failed_timer_attempts": failures,
               "heartbeat": heartbeat, "queue_depth": snapshot.get("queue_depth"),
               "inventory": snapshot.get("inventory"), "oci_usage": snapshot.get("oci_usage"),
               "adapter_attempts": snapshot.get("adapters"), "timers": snapshot.get("timers")}
-    _atomic_snapshot(state, report, report_name)
-    return "recorded"
 
 
 def write_snapshot(root, *, now, database=None, timer_runner=None, boot_time=None):

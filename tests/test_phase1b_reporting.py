@@ -16,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import adapter_inventory as inventory
 import adapter_ai as ai
+import adapter_email as mail
 import adapter_oci_usage as oci
 import nexus_heartbeat as heartbeat
 import dashboard_snapshot as snapshot
@@ -23,6 +24,45 @@ import private_task_ledger as ledger
 
 QUERY_START = datetime(2026, 12, 6, 13, 0, 24, tzinfo=timezone.utc)
 QUERY_END = QUERY_START + timedelta(seconds=3)
+
+
+class ZohoOauthReadTests(unittest.TestCase):
+    def test_binds_owner_and_inbox_and_records_no_mail_metadata(self):
+        calls = []
+        responses = iter((
+            {"access_token": "fixture.token"},
+            {"status": {"code": 200}, "data": [
+                {"accountId": "88", "primaryEmailAddress": "other@example.com"},
+                {"accountId": "12", "primaryEmailAddress": "owner@example.com"}]},
+            {"status": {"code": 200}, "data": [{"folderName": "Inbox", "folderId": "29"}]},
+            {"status": {"code": 200}, "data": [{"subject": "private fixture"}]},
+        ))
+
+        def request(url, **kwargs):
+            calls.append((url, kwargs))
+            return next(responses)
+
+        grant = {"client_id": "client.testing", "client_secret": "secret.testing", "refresh_token": "refresh.testing"}
+        with patch.object(mail, "read_owner_file", side_effect=[json.dumps(grant), "owner@example.com"]):
+            result = mail.zoho_oauth_read("live", request=request)
+        self.assertEqual([url for url, _ in calls], [
+            "https://accounts.zoho.in/oauth/v2/token",
+            "https://mail.zoho.in/api/accounts",
+            "https://mail.zoho.in/api/accounts/12/folders",
+            "https://mail.zoho.in/api/accounts/12/messages/view?folderId=29&start=1&limit=1",
+        ])
+        self.assertEqual(calls[0][1]["form"]["grant_type"], "refresh_token")
+        self.assertEqual(result, {"provider": "zoho", "transport": "oauth-rest-india", "read_only": True,
+                                  "status": "ok", "mailbox_matches": True, "inbox_found": True,
+                                  "message_metadata_count": 1})
+
+    def test_dry_run_and_missing_grant_make_no_requests(self):
+        def forbidden(*args, **kwargs):
+            raise AssertionError("OAuth transport invoked")
+
+        self.assertEqual(mail.zoho_oauth_read("offline", request=forbidden)["status"], "dry-run")
+        with patch.object(mail, "read_owner_file", side_effect=[None, "owner@example.com"]):
+            self.assertEqual(mail.zoho_oauth_read("live", request=forbidden)["status"], "BLOCKED")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Checks owner-only quota filesystem")
@@ -196,6 +236,26 @@ class SnapshotReportingTests(unittest.TestCase):
         path.write_bytes(data)
         path.chmod(0o600)
 
+    def test_daily_analysis_reuses_the_ledger_receipt_without_repeating_inference(self):
+        aggregate = {"queue_depth": 2, "report_date_ist": "2026-12-06",
+                     "installed_commit": self.revision, "generated_at": snapshot._utc(self.now),
+                     "observed_successful_slots": 48, "heartbeat": {"evidence_sha256": "b" * 64},
+                     "inventory": {"status": "verified", "stale": False, "evidence_sha256": "c" * 64},
+                     "oci_usage": {"evidence_sha256": "d" * 64}}
+        with patch.object(snapshot, "daily_evidence", return_value=aggregate), patch.object(
+                ai.PersistentQuota, "reserve", return_value=True) as reserve, patch.object(
+                ai, "local_inference", return_value="PENDING") as model:
+            first = heartbeat.record_daily_analysis(self.db, self.root, self.outputs, clock=lambda: self.now)
+            second = heartbeat.record_daily_analysis(self.db, self.root, self.outputs, clock=lambda: self.now + 300)
+        self.assertEqual(first["status"], "succeeded")
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(first["exec_id"], second["exec_id"])
+        reserve.assert_called_once_with("nexus-local", self.now)
+        model.assert_called_once()
+        payload = json.loads((self.outputs / (first["exec_id"] + ".json")).read_bytes())
+        self.assertEqual(payload["queue_analysis"], "PENDING")
+        self.assertEqual(payload["inventory_sha256"], "c" * 64)
+
     def produce(self, *, employee, operation, key, started, ended, artifact=None, failure=None, provider=None):
         task = ledger.submit(self.db, tenant="nexus", employee=employee, operation=operation,
                              idempotency_key=key, input_sha256="a" * 64,
@@ -357,7 +417,8 @@ class SnapshotReportingTests(unittest.TestCase):
                 snapshot, "write_daily_report", return_value="recorded") as daily:
             result = heartbeat.refresh_reporting(self.db, self.root, self.outputs,
                                                  clock=lambda: self.now, timer_runner=lambda _: "active")
-        self.assertEqual(result, {"inventory": "current", "dashboard": "ok", "daily_report": "recorded"})
+        self.assertEqual(result, {"inventory": "current", "dashboard": "ok", "daily_report": "recorded",
+                                 "daily_analysis": {"status": "awaiting-current-inventory"}})
         daily.assert_called_once_with(self.root, now=self.now)
         manifest = json.loads((self.outputs.parent / "inventory.json").read_bytes())
         rendered = json.loads((self.outputs.parent / "dashboard-snapshot.json").read_bytes())

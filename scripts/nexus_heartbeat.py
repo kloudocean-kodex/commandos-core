@@ -313,7 +313,52 @@ def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
         report_status = write_daily_report(root, now=clock()) if dashboard_status == "ok" else "unavailable"
     except (OSError, ValueError, sqlite3.Error):
         report_status = "unavailable"
-    return {"inventory": inventory_status, "dashboard": dashboard_status, "daily_report": report_status}
+    try:
+        analysis = (record_daily_analysis(db, root, output, clock=clock)
+                    if report_status in ("recorded", "already-recorded") else {"status": "deferred"})
+    except (OSError, ValueError, sqlite3.Error):
+        analysis = {"status": "unavailable"}
+    return {"inventory": inventory_status, "dashboard": dashboard_status, "daily_report": report_status,
+            "daily_analysis": analysis}
+
+
+def record_daily_analysis(db, root, output, *, clock):
+    from adapter_ai import PersistentQuota, local_inference
+    from adapter_live import record
+    from dashboard_snapshot import daily_evidence
+
+    now = clock()
+    report = daily_evidence(root, now=now)
+    if report is None or report["inventory"].get("status") != "verified" or report["inventory"].get("stale"):
+        return {"status": "awaiting-current-inventory"}
+    depth = report["queue_depth"]
+    if type(depth) is not int or depth < 0:
+        return {"status": "awaiting-queue-evidence"}
+
+    def analyze(_params):
+        quota = PersistentQuota(Path(root) / "state" / "ai-quota")
+        if not quota.reserve("nexus-local", now):
+            return {"status": "BLOCKED", "reason": "local inference quota unavailable"}
+        prompt = (f"An operations report measured a task queue depth of {depth}. "
+                  "If depth is zero, answer EMPTY. If greater than zero, answer PENDING. "
+                  "Reply with one word only.")
+        try:
+            answer = local_inference(prompt, max_tokens=8)
+        except (OSError, ValueError):
+            return {"status": "failed", "reason": "local inference unavailable"}
+        if answer != ("EMPTY" if depth == 0 else "PENDING"):
+            return {"status": "failed", "reason": "unverified queue analysis"}
+        return {"status": "ok", "provider": "nexus-local", "queue_analysis": answer,
+                "queue_depth": depth, "report_date_ist": report["report_date_ist"],
+                "revision": report["installed_commit"], "generated_at": report["generated_at"],
+                "observed_successful_slots": report["observed_successful_slots"],
+                "inventory_sha256": report["inventory"]["evidence_sha256"],
+                "billing_sha256": report["oci_usage"].get("evidence_sha256"),
+                "heartbeat_sha256": report["heartbeat"]["evidence_sha256"]}
+
+    key = f"l1-report:{report['report_date_ist']}:{report['installed_commit']}"
+    return record(db, output, "adapter_ai", {"mode": "daily-report"}, now,
+                  key=key, max_attempts=1, invoke=analyze, clock=clock)
 
 
 class ReportingTimeout(BaseException):

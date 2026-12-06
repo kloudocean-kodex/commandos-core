@@ -2,9 +2,13 @@
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 import imaplib
+import json
 import re
 import smtplib
 import ssl
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from adapter_credentials import blocked, config_dir, credential, read_owner_file
 
@@ -28,6 +32,8 @@ def run(params=None):
     action = params.get("action", "send")
     if provider not in PROVIDERS:
         return {"status": "rejected", "reason": "unknown mail provider"}
+    if action == "oauth-read" and provider == "zoho":
+        return zoho_oauth_read(mode)
     if action == "headers":
         return read_latest(provider, mode)
     if action != "send":
@@ -114,7 +120,7 @@ def _mail_credentials(provider):
     return identity.strip(), password, None
 
 
-def build_message(sender, recipient, subject):
+def build_message(sender, recipient, subject, body="CommandOS phase 1B mail check."):
     message = EmailMessage()
     message["From"] = sender
     message["To"] = recipient
@@ -122,11 +128,12 @@ def build_message(sender, recipient, subject):
     message["Date"] = formatdate(usegmt=True)
     domain = sender.split("@", 1)[1]
     message["Message-ID"] = make_msgid(domain=domain)
-    message.set_content("CommandOS phase 1B mail check.")
+    message.set_content(body)
     return message
 
 
-def send_live(provider, recipient, subject="CommandOS phase 1B", smtp_factory=None):
+def send_live(provider, recipient, subject="CommandOS phase 1B", smtp_factory=None,
+              *, body="CommandOS phase 1B mail check."):
     planned = prepare_send(provider, recipient, "dry-run", subject=subject)
     if planned.get("status") != "dry-run":
         return planned
@@ -136,7 +143,7 @@ def send_live(provider, recipient, subject="CommandOS phase 1B", smtp_factory=No
     target = planned["to"]
     sender = planned.get("sender", identity)
     host, port = PROVIDERS[provider]["smtp"]
-    message = build_message(sender, target, normalize_subject(subject))
+    message = build_message(sender, target, normalize_subject(subject), body)
     result = {"provider": provider, "to": target, "sender": sender, "message_id": message["Message-ID"]}
     client = None
     try:
@@ -212,6 +219,84 @@ def read_latest(provider, mode, fetch=None):
     parsed["provider"] = provider
     parsed["headers_only"] = True
     return parsed
+
+
+class _ZohoNoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _zoho_json(url, *, form=None, token=None):
+    data = urlencode(form).encode("ascii") if form is not None else None
+    request = Request(url, data=data, headers={"Accept": "application/json"})
+    if token is not None:
+        request.add_unredirected_header("Authorization", "Zoho-oauthtoken " + token)
+    with build_opener(_ZohoNoRedirect()).open(request, timeout=12) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Zoho reply exceeds the bounded read")
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("Invalid Zoho reply")
+    return result
+
+
+def _zoho_rows(reply):
+    status, rows = reply.get("status"), reply.get("data")
+    if not isinstance(status, dict) or status.get("code") != 200 or not isinstance(rows, list):
+        raise ValueError("Invalid Zoho Mail result")
+    if any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Invalid Zoho Mail result")
+    return rows
+
+
+def _zoho_id(rows, field):
+    if len(rows) != 1:
+        raise ValueError("Zoho mailbox or folder could not be bound")
+    value = rows[0].get(field)
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,25}", value):
+        raise ValueError("Invalid Zoho identifier")
+    return value
+
+
+def zoho_oauth_read(mode, request=None):
+    evidence = {"provider": "zoho", "transport": "oauth-rest-india", "read_only": True}
+    if mode != "live":
+        return {**evidence, "status": "dry-run", "message_limit": 1}
+    raw = read_owner_file(config_dir() / "email-zoho-oauth.json")
+    owner = read_owner_file(config_dir() / "email-zoho-username")
+    if not raw or raw == "DENIED" or not owner or owner == "DENIED" or not normalize_recipient(owner):
+        return {**evidence, **blocked("owner-only Zoho OAuth grant and mailbox are required")}
+    request = request or _zoho_json
+    endpoint = "https://mail.zoho.in/api/accounts"
+    try:
+        grant = json.loads(raw)
+        fields = {"client_id", "client_secret", "refresh_token"}
+        if not isinstance(grant, dict) or grant.keys() != fields or any(
+                not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._~-]{8,1024}", value)
+                for value in grant.values()):
+            raise ValueError("Invalid Zoho OAuth grant")
+        refresh = request("https://accounts.zoho.in/oauth/v2/token", form={**grant, "grant_type": "refresh_token"})
+        token = refresh.get("access_token")
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~-]{8,2048}", token):
+            return {**evidence, "status": "failed", "reason": "Zoho OAuth refresh refused"}
+        accounts = _zoho_rows(request(endpoint, token=token))
+        account = _zoho_id([r for r in accounts if isinstance(r.get("primaryEmailAddress"), str)
+                            and r["primaryEmailAddress"].casefold() == owner.casefold()], "accountId")
+        path = f"{endpoint}/{account}"
+        folders = _zoho_rows(request(f"{path}/folders", token=token))
+        inbox = _zoho_id([r for r in folders if isinstance(r.get("folderName"), str)
+                          and r["folderName"].casefold() == "inbox"], "folderId")
+        query = urlencode({"folderId": inbox, "start": 1, "limit": 1})
+        messages = _zoho_rows(request(f"{path}/messages/view?{query}", token=token))
+        if len(messages) > 1:
+            raise ValueError("Zoho did not honor the message limit")
+    except HTTPError as exc:
+        return {**evidence, "status": "failed", "reason": "Zoho provider refused the read", "http_status": exc.code}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {**evidence, "status": "failed", "reason": "Zoho OAuth scope or response could not be verified"}
+    return {**evidence, "status": "ok", "mailbox_matches": True, "inbox_found": True,
+            "message_metadata_count": len(messages)}
 
 
 def imap_fetch(provider, identity, password):

@@ -1,7 +1,9 @@
 """Free-tier text generation. Pollinations is first; keyed providers join only when a key file exists."""
 import json
+import os
 from pathlib import Path
 import stat
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -17,7 +19,48 @@ PROVIDERS = (
     {"name": "pollinations", "model": "openai", "needs_key": False},
     {"name": "gemini", "model": "gemini-2.0-flash", "needs_key": True},
     {"name": "openrouter", "model": "openrouter/free", "needs_key": True},
+    {"name": "nexus-local", "model": "qwen2.5-0.5b-instruct-q4_k_m", "needs_key": False},
 )
+LOCAL_FOLDER = "commandos/venvs/local-inference"
+
+
+def local_inference(prompt, *, max_tokens=48):
+    if not isinstance(prompt, str) or not 0 < len(prompt) <= 1100 or "<|" in prompt:
+        raise ValueError("Local inference prompt outside the approved bounds")
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 80:
+        raise ValueError("Local inference token budget outside the approved bounds")
+    root = Path.home() / LOCAL_FOLDER
+    binary = root / "llama-b13032" / "llama-completion"
+    model = root / "model.gguf"
+    for asset in (binary, model):
+        info = asset.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("Unexpected local inference artifact")
+    if model.stat().st_size != 491400032:
+        raise ValueError("Unexpected local model size")
+    deps = root / "dependencies" / "usr/lib/aarch64-linux-gnu"
+    env = {"PATH": os.defpath, "LD_LIBRARY_PATH": f"{binary.parent}:{deps}"}
+    chat = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+    args = ["nice", "-n", "10", str(binary), "-m", str(model), "-p", chat,
+            "--no-conversation", "--simple-io", "--no-warmup", "--temp", "0",
+            "-t", "1", "-c", "768", "-n", str(max_tokens), "-ngl", "0"]
+    try:
+        result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                encoding="utf-8", timeout=12, check=True)
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Local inference failed") from exc
+    _, prefix, answer = result.stdout.partition("\nassistant\n")
+    if not prefix or not answer.strip() or len(answer) > 1200:
+        raise ValueError("Local inference returned an invalid response")
+    return answer.split("[end of text]", 1)[0].strip()
+
+
+def _local_transport(prompt, _key, _model):
+    return local_inference(prompt, max_tokens=8), None
+
+
+def _controlled_primary_failure(*_args):
+    raise TimeoutError("owner-operated fallback rehearsal")
 
 
 def describe():
@@ -78,7 +121,13 @@ def run(params=None):
     mode = params.get("mode", "offline")
     if mode != "live":
         return empty("offline", "offline")
-    prompt = FIXED_PROBES.get(params.get("probe", "availability"))
+    kind = params.get("probe", "availability")
+    if kind == "fallback":
+        return generate(ARITHMETIC, transports={"pollinations": _controlled_primary_failure,
+                                                 "nexus-local": _local_transport},
+                        keys={}, quota=PersistentQuota(Path.home() / "commandos/state/ai-quota"),
+                        controlled_failure=True)
+    prompt = FIXED_PROBES.get(kind)
     if prompt is None:
         return empty("rejected", "unknown fixed probe")
     return generate(prompt, quota=PersistentQuota(Path.home() / "commandos/state/ai-quota"))
@@ -89,7 +138,7 @@ def empty(status, reason, provider=None, model=None, latency_ms=None, tokens=Non
             "latency_ms": latency_ms, "tokens": tokens, "cost_usd": cost_usd}
 
 
-def generate(prompt, *, transports=None, keys=None, quota=None, now=None):
+def generate(prompt, *, transports=None, keys=None, quota=None, now=None, controlled_failure=False):
     if not isinstance(prompt, str) or prompt not in EXPECTED_OUTPUT:
         return empty("rejected", "prompt is not an approved test prompt")
     expected = EXPECTED_OUTPUT[prompt]
@@ -98,10 +147,13 @@ def generate(prompt, *, transports=None, keys=None, quota=None, now=None):
     keys = keys if keys is not None else live_keys()
     transports = transports if transports is not None else {"pollinations": pollinations_transport,
                                                             "gemini": gemini_transport,
-                                                            "openrouter": openrouter_transport}
+                                                            "openrouter": openrouter_transport,
+                                                            "nexus-local": _local_transport}
     skipped = []
     for item in PROVIDERS:
         name = item["name"]
+        if name not in transports:
+            continue
         key = keys.get(name)
         if key == "DENIED":
             return blocked("ai key file permissions")
@@ -127,7 +179,8 @@ def generate(prompt, *, transports=None, keys=None, quota=None, now=None):
         return {"status": "ok", "reason": None, "text": expected, "provider": name,
                 "model": item["model"], "latency_ms": int((time.monotonic() - started) * 1000),
                 "tokens": tokens if type(tokens) is int and tokens >= 0 else None,
-                "fallback_used": bool(skipped), "provider_observations": skipped, "cost_usd": None}
+                "fallback_used": bool(skipped), "provider_observations": skipped,
+                "controlled_primary_failure": controlled_failure, "cost_usd": None}
     if skipped and all(item["needs_key"] and not keys.get(item["name"]) for item in PROVIDERS if item["needs_key"]) and "pollinations:failed" in skipped:
         return empty("BLOCKED", "no free provider available")
     if not any(not item["needs_key"] or keys.get(item["name"]) for item in PROVIDERS):
