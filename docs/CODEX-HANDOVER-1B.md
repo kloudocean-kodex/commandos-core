@@ -1,0 +1,51 @@
+# CommandOS Layer 1 Phase 1B handover
+
+## Protected release
+
+Promote a reviewed candidate through the exact-push verification and protected owner approval on `phase4/persistent-release`. Follow all six steps in [the Nexus release handover](CODEX-HANDOVER.md), including byte attestation, controller maintenance for the changed manifest allowlist, and the single-use approval receipt. Keep draft PR #15 open by using a corrected commit with the deployed Phase 1A revision as its parent. Verify the installed and desired revisions, the worker, and all three existing user timers after activation.
+
+## Owner configuration
+
+Place credentials in the existing owner config directory `~/commandos/config` with mode `0600`. Keep credentials and private result payloads out of GitHub and chat. Config file checks reject group-readable files and symlinks.
+
+| Integration | Files or authorization |
+| --- | --- |
+| Cloudflare | `cloudflare.token` with Workers KV Storage Write and Zone Read for the approved account. Optional `cloudflare-account-id` pins the account. Without it, the token must see exactly one account. |
+| Gmail, Zoho and iCloud | `email-<provider>-username` and `email-<provider>-app-password`. The optional `email-<provider>-sender` sets a single approved From and envelope sender. Provider authentication uses the username. |
+| Mail recipient | `email-allowlist` contains exactly the owner's approved destination. |
+| AI | Pollinations is the keyless first choice. An existing owner-approved `gemini.key` or `openrouter.key` may enable a fallback. |
+| Drive | The existing `commandos-drive` remote in `~/.config/rclone/rclone.conf`. |
+| OCI | The existing Nexus instance principal and OCI SDK at `~/commandos/venvs/oci/bin/python`. Policy `commandos-nexus-usage-read` grants the existing dynamic group read access to `usage-report` in the tenancy. |
+
+## Run checks
+
+Run the installed `~/commandos/runtime/adapter_live.py` as the Nexus owner. Reuse the same inputs and optional `--run-id` to resume a due retry. The original deadline stays fixed, and a completed invocation returns its existing verified receipt. Use a distinct run ID for a deliberate new observation, such as a new billing day or an earlier check blocked by missing credentials. A queued or waiting attempt exits 75. A blocked, unknown, or failed result exits nonzero with a recorded reason.
+
+```bash
+cd "$HOME/commandos/runtime"
+python3 -B adapter_live.py --adapter adapter_cloudflare --mode live
+python3 -B adapter_live.py --adapter adapter_email --mode dry-run --provider gmail --to OWNER@example.com
+python3 -B adapter_live.py --adapter adapter_email --mode live --action headers --provider gmail
+python3 -B adapter_live.py --adapter adapter_email --mode live --action headers --provider zoho
+python3 -B adapter_live.py --adapter adapter_email --mode live --action headers --provider icloud
+python3 -B adapter_live.py --adapter adapter_ai --mode live
+python3 -B adapter_live.py --adapter adapter_web --mode offline
+python3 -B adapter_live.py --adapter adapter_drive --action quota
+python3 -B adapter_live.py --adapter adapter_inventory --mode export-plan
+python3 -B adapter_live.py --adapter adapter_oci_usage --mode live --run-id "$(date -u +%F)"
+python3 -B dashboard_snapshot.py
+```
+
+Use the actual owner address in the mail dry run. Run the one separately approved SMTP test only after the dry run and corresponding IMAP check pass. Use `--mode live --action send --to OWNER@example.com` and the specified provider. TLS verifies the provider hostname and certificate. An SMTP acceptance receipt records server acceptance. Inbox delivery requires a separate readback. An interrupted or ambiguous send has no automatic replay. Check the mailbox before considering any further send.
+
+Cloudflare writes one value only to its own disposable test namespace. A pass requires value readback, deletion acknowledgement and confirmation that the namespace is absent. Failure records preserve the namespace title and any known leftover ID for owner reconciliation.
+
+The web renderer uses the owner-local Playwright Chromium installation under `~/commandos/venvs/web`. The reviewed staged `scripts/install_playwright_chromium.sh` prepares that environment and tests a local browser launch. Run `adapter_live.py --adapter adapter_web --mode live --kind render --url https://example.com/` after the browser launch check. The Drive action `read --file-id ID` resolves metadata and size for an exact authorized object. The inventory export-plan checks capacity only. The Phase 1B checks leave the nominated 5.34 GiB export at its source.
+
+## Private evidence
+
+The OCI adapter asks the provider for the prior complete UTC day. Its receipt records query timestamps, period, currency, amount and ingestion status. Non-USD amounts stay in the provider currency. The dashboard reads a verified saved billing receipt and labels its age separately from the provider reporting period. It also checks the stored heartbeat against the installed revision and the current boot.
+
+The snapshot is an owner-only file at `~/commandos/state/dashboard-snapshot.json`. An owner dashboard should consume this file via an authenticated, allowlisted route or import only the sanitized snapshot. The SQLite database, raw outputs, and the rest of the state directory stay private.
+
+A public execution receipt may include the approved revision, aggregate statuses and safe execution IDs. Keep provider identities, credentials, mailbox headers, Drive names and raw artifacts in the owner evidence. Treat test suite results and live receipt results as separate evidence.

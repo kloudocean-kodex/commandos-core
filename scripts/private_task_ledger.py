@@ -137,7 +137,7 @@ def lease_end(now, seconds):
 
 
 def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
-           now, deadline, max_attempts=3, dependencies=()):
+           now, deadline, max_attempts=3, dependencies=(), reuse_deadline=False):
     for value in (tenant, employee, operation, idempotency_key):
         checked(IDENTIFIER, value)
     checked(DIGEST, input_sha256)
@@ -145,6 +145,8 @@ def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
     check_utc_second(deadline)
     if now >= deadline:
         raise ValueError("Task deadline must be in the future")
+    if type(reuse_deadline) is not bool:
+        raise ValueError("Invalid deadline reuse choice")
     if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
         raise ValueError("Use at most five attempts per task")
     dependencies = tuple(sorted(set(checked(IDENTIFIER, value) for value in dependencies)))
@@ -175,6 +177,10 @@ def submit(db, *, tenant, employee, operation, idempotency_key, input_sha256,
             """SELECT depends_on FROM private_task_dependencies WHERE tenant=? AND task_id=?
                ORDER BY depends_on""", (tenant, existing[0]),
         ))
+        # The owner CLI derives the initial deadline from its invocation time.
+        # Keep that deadline on replay alongside the other immutable bindings.
+        if reuse_deadline:
+            binding = (employee, operation, input_sha256, existing[4], max_attempts)
         if existing[1:] != binding or prior != dependencies:
             raise TaskConflict("Idempotency key already binds different task input")
         return existing[0]
