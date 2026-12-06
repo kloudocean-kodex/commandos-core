@@ -17,9 +17,12 @@ RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
            "archive_transfer.py", "archive_ingest.py",
            "adapter_dispatch.py", "adapter_registry.py", "adapter_resource_probe.py",
            "nexus_heartbeat.py")
+HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
 FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "scripts/stage_release.py", "scripts/activate_release.py",
          "scripts/deploy_verify_rollback.py",
+         "tests/test_phase1a.py",
+         *("systemd/" + name for name in HEARTBEAT_UNITS),
          "tests/test_drive_inventory.py", "tests/test_archive_inventory.py",
          "tests/test_archive_ingest.py", "tests/test_private_task_ledger.py", "tests/test_private_task_broker.py",
          "tests/test_private_task_transport.py", "tests/test_stage_release.py",
@@ -54,7 +57,8 @@ def stage(repo, commit, releases):
             raw = git(repo, "show", commit + ":" + name)
             dest = candidate / name
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            compile(raw, name, "exec")
+            if dest.suffix == ".py":
+                compile(raw, name, "exec")
             dest.write_bytes(raw)
             dest.chmod(0o600)
             hashes[name] = hashlib.sha256(raw).hexdigest()

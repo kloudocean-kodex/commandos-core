@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
-from activate_release import ctl, probe, TIMER, SERVICE
+from activate_release import (ctl, probe, TIMER, SERVICE, heartbeat_files,
+                              stop_heartbeat, sync_heartbeat, unit_directory)
 from reconcile_release import reconcile
 
 ORIGIN = "https://github.com/kloudocean-kodex/commandos-core.git"
@@ -75,6 +77,7 @@ def recover(root, previous, target):
     backups = root / "runtime-backups"
     backup = backups / previous
     quarantine = backups / (target + ".interrupted")
+    units = unit_directory(root)
     with (root / ".activate.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = installed(root)
@@ -88,6 +91,7 @@ def recover(root, previous, target):
                 raise RuntimeError("Quarantine already exists")
             ctl("stop", TIMER)
             ctl("stop", SERVICE)
+            stop_heartbeat(units)
             if current == target:
                 runtime.rename(quarantine)
                 syncdir(backups)
@@ -95,6 +99,11 @@ def recover(root, previous, target):
             backup.rename(runtime)
             syncdir(backups)
             syncdir(root)
+        else:
+            # An interrupted earlier rollback may have restored only the runtime.
+            stop_heartbeat(units)
+        sync_heartbeat(units, heartbeat_files(runtime / "systemd"),
+                       heartbeat_files(root / "releases" / target / "systemd"))
         ctl("start", TIMER)
         probe(root)
         ctl("is-active", TIMER)
@@ -125,18 +134,33 @@ def tick(root):
         if previous == target:
             ctl("is-active", TIMER)
             return {"status": "already-installed", "target": target}
+        rollback_request = control / "verify-rollback"
+        verify_rollback = rollback_request.exists() or rollback_request.is_symlink()
+        if verify_rollback:
+            info = rollback_request.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                    or rollback_request.read_text().strip() != f"{previous} {target}"):
+                raise ValueError("Rollback check must bind the approved transition")
         repo = control / "checkout"
         checkout(repo, target)
         txn = {"status": "pending", "previous": previous, "target": target}
         record(state, txn)
         try:
-            reconcile(repo, root, target)
+            activation = reconcile(repo, root, target, verify_rollback=verify_rollback)
+            if verify_rollback and not activation.get("rollback"):
+                raise RuntimeError("Requested rollback verification was not recorded")
         except Exception:
             recover(root, previous, target)
             record(state, {**txn, "status": "failed-recovered"})
             raise
         result = {**txn, "status": "activated"}
+        if verify_rollback:
+            result["rollback"] = activation["rollback"]
         record(state, result)
+        if verify_rollback:
+            rollback_request.unlink()
+            syncdir(control)
         return result
 
 

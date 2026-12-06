@@ -44,13 +44,30 @@ class PersistentControllerTests(unittest.TestCase):
 
     def test_activation_records_transaction(self):
         self.desired.write_text(self.new)
-        def run(*args):
+        def run(*args, **kwargs):
             self.assertEqual(json.loads(self.state.read_text())["status"], "pending")
             (self.runtime / "installed-commit").write_text(self.new)
         self.reconcile.side_effect = run
         self.assertEqual(m.tick(self.root)["status"], "activated")
         self.assertEqual(m.tick(self.root)["status"], "already-installed")
         self.reconcile.assert_called_once()
+
+    def test_rollback_guard_binds_and_records_exact_transition(self):
+        self.desired.write_text(self.new)
+        request = self.control / "verify-rollback"
+        request.write_text(f"{self.old} {'c' * 40}\n")
+        request.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "bind the approved"):
+            m.tick(self.root)
+        self.reconcile.assert_not_called()
+
+        request.write_text(f"{self.old} {self.new}\n")
+        proof = {"revision": self.old, "worker_online": True, "runtime_hashes_match": True}
+        self.reconcile.return_value = {"rollback": proof}
+        self.assertEqual(m.tick(self.root)["rollback"], proof)
+        self.assertEqual(json.loads(self.state.read_text())["rollback"], proof)
+        self.assertFalse(request.exists())
+        self.assertTrue(self.reconcile.call_args.kwargs["verify_rollback"])
 
     def test_failed_candidate_not_retried(self):
         self.desired.write_text(self.new)

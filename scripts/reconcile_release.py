@@ -14,7 +14,7 @@ from stage_release import git, stage
 from activate_release import activate, validate, probe, ctl, TIMER
 
 
-def reconcile(repo, root, commit):
+def reconcile(repo, root, commit, *, verify_rollback=False):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Full reviewed commit required")
     repo, root = Path(repo).resolve(), Path(root).resolve()
@@ -36,13 +36,14 @@ def reconcile(repo, root, commit):
         if not candidate.exists() and not candidate.is_symlink():
             stage(repo, commit, releases)
         validate(candidate, commit)
-        result = activate(root, commit)
+        result = activate(root, commit, verify_rollback=verify_rollback)
         if result.get("installed") != commit:
             raise RuntimeError("Activation result mismatch")
         if (root / "runtime" / "installed-commit").read_text().strip() != commit:
             raise RuntimeError("Installed revision mismatch")
         ctl("is-active", TIMER)
-        return {"installed": commit, "previous": installed, "status": "activated"}
+        return {"installed": commit, "previous": installed, "status": "activated",
+                "rollback": result.get("rollback")}
 
 
 def main():

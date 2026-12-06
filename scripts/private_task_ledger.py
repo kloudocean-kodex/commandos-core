@@ -76,7 +76,6 @@ CREATE INDEX IF NOT EXISTS execution_record_search
 """
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 EXEC_ID = re.compile(r"[0-9a-f]{32}")
-RESULT_PATH = re.compile(r"outputs/[0-9a-f]{32}\.json")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 LEASE_SECONDS = 900
 # Leave room for the maximum lease extension and retry backoff in SQLite integers.
@@ -97,6 +96,7 @@ class Lease:
     token: str
     expires_at: int
     attempt: int
+    idempotency_key: str | None = None
 
 
 def initialize(db):
@@ -190,30 +190,8 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60, task_id=Non
         raise ValueError("Concurrency bound must be from 1 to 5")
     selector = (tenant, employee, operation, task_id, task_id)
     with transaction(db):
-        db.execute(
-            """UPDATE private_task_attempts SET state='expired', observed_closed_at=?
-               WHERE state='leased' AND (tenant, task_id, attempt) IN (
-                 SELECT tenant, task_id, attempts FROM private_tasks
-                 WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
-                   AND status='leased' AND lease_until<=?
-               )""",
-            (now, *selector, now),
-        )
-        db.execute(
-            """UPDATE private_tasks SET status=CASE
-                     WHEN deadline<=? OR attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
-                   available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL,
-                   lease_started_at=NULL, lease_until=NULL
-               WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
-                 AND status='leased' AND lease_until<=?""",
-            (now, *selector, now),
-        )
-        db.execute(
-            """UPDATE private_tasks SET status='failed'
-               WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
-                 AND status='queued' AND deadline<=?""",
-            (*selector, now),
-        )
+        # Sweep the whole claim scope, even when a caller requested one task.
+        _recover(db, tenant, employee, now, operation)
         db.execute(
             """UPDATE private_tasks SET status='blocked'
                WHERE tenant=? AND employee=? AND operation=? AND (? IS NULL OR task_id=?)
@@ -248,7 +226,8 @@ def claim(db, *, tenant, employee, operation, now, lease_seconds=60, task_id=Non
                    )
                  ORDER BY t.available_at, t.deadline, t.task_id LIMIT 1
                )
-               RETURNING task_id, tenant, employee, operation, input_sha256, lease_token, lease_until, attempts""",
+               RETURNING task_id, tenant, employee, operation, input_sha256, lease_token, lease_until, attempts,
+                         idempotency_key""",
             (uuid4().hex, now, expires, *selector, now, now),
         ).fetchone()
         if item is None:
@@ -295,13 +274,18 @@ def complete(db, lease, result_sha256, now, *, execution_provider=None, evidence
             """UPDATE private_tasks SET status='completed', result_sha256=?, completed_at=?, lease_until=NULL
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
                  AND attempts=?
-                 AND status='leased' AND lease_started_at<=? AND lease_until>?""",
+                 AND status='leased' AND lease_started_at<=? AND lease_until>?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM execution_records e
+                   WHERE e.tenant=private_tasks.tenant AND e.task_id=private_tasks.task_id
+                     AND e.attempt=private_tasks.attempts AND e.status='running'
+                 )""",
             (result_sha256, now, *lease_binding(lease), now, now),
         )
         if updated.rowcount == 1:
             db.execute(
-                """UPDATE private_task_attempts SET state='completed', observed_closed_at=?,
-                       execution_provider=?, evidence_sha256=?
+                 """UPDATE private_task_attempts SET state='completed', observed_closed_at=?,
+                        execution_provider=COALESCE(?, execution_provider), evidence_sha256=?
                    WHERE tenant=? AND task_id=? AND attempt=? AND state='leased'""",
                 (now, execution_provider, evidence_sha256, lease.tenant, lease.task_id, lease.attempt),
             )
@@ -332,6 +316,11 @@ def fail(db, lease, now, *, retry=False):
                WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=? AND lease_token=?
                  AND attempts=?
                  AND status='leased' AND lease_started_at<=? AND lease_until>?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM execution_records e
+                   WHERE e.tenant=private_tasks.tenant AND e.task_id=private_tasks.task_id
+                     AND e.attempt=private_tasks.attempts AND e.status='running'
+                 )
                RETURNING status""",
             (retry, now, now, *lease_binding(lease), now, now),
         ).fetchone()
@@ -406,50 +395,60 @@ def queue_depth(db, *, tenant, employee):
     ).fetchone()[0]
 
 
-def open_execution(db, lease, now):
+def task_state(db, *, tenant, employee, operation, task_id):
+    for value in (tenant, employee, operation, task_id):
+        checked(IDENTIFIER, value)
+    row = db.execute(
+        """SELECT status FROM private_tasks WHERE tenant=? AND employee=? AND operation=? AND task_id=?""",
+        (tenant, employee, operation, task_id),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def open_execution(db, lease, now, *, execution_provider=None):
     """Attach one running observation to the current leased attempt."""
     check_utc_second(now)
+    if execution_provider is not None:
+        checked(IDENTIFIER, execution_provider)
     with transaction(db):
-        existing = db.execute(
-            """SELECT exec_id, status FROM execution_records
-               WHERE tenant=? AND task_id=? AND attempt=?""",
-            (lease.tenant, lease.task_id, lease.attempt),
-        ).fetchone()
-        if existing:
-            if existing[1] != "running":
-                raise TaskConflict("Execution already closed")
-            return existing[0]
-        current = db.execute(
-            """SELECT 1 FROM private_tasks
-               WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=?
-                 AND lease_token=? AND attempts=? AND status='leased' AND lease_until>?""",
-            (*lease_binding(lease), now),
-        ).fetchone()
-        if not current:
-            raise TaskConflict("Lease is no longer current")
-        exec_id = uuid4().hex
-        db.execute(
+        row = db.execute(
             """INSERT INTO execution_records
-               (exec_id, tenant, task_id, operation, attempt, status, started_at)
-               VALUES (?, ?, ?, ?, ?, 'running', ?)""",
-            (exec_id, lease.tenant, lease.task_id, lease.operation, lease.attempt, now),
-        )
-        return exec_id
+                 (exec_id, tenant, task_id, operation, attempt, status, started_at)
+               SELECT ?, tenant, task_id, operation, attempts, 'running', ? FROM private_tasks
+               WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=?
+                 AND lease_token=? AND attempts=? AND status='leased'
+                 AND lease_started_at<=? AND lease_until>?
+               ON CONFLICT(tenant, task_id, attempt) DO NOTHING RETURNING exec_id""",
+            (uuid4().hex, now, *lease_binding(lease), now, now),
+        ).fetchone()
+        if not row:
+            raise TaskConflict("Lease is no longer current or already has an execution")
+        if execution_provider is not None:
+            bound = db.execute(
+                """UPDATE private_task_attempts SET execution_provider=?
+                   WHERE tenant=? AND task_id=? AND attempt=? AND state='leased'""",
+                (execution_provider, lease.tenant, lease.task_id, lease.attempt),
+            )
+            if bound.rowcount != 1:
+                raise TaskConflict("Execution attempt is unavailable")
+        return row[0]
 
 
-def close_execution(db, lease, exec_id, now, *, status, result=None, error_type=None, error_detail=None):
+def close_execution(db, lease, exec_id, now, *, status, result=None, result_sha256=None,
+                    error_type=None, error_detail=None, retry=False):
+    """Close the execution and transition the canonical leased task atomically."""
     checked(EXEC_ID, exec_id)
     check_utc_second(now)
-    if status not in ("succeeded", "failed"):
+    if status not in ("succeeded", "failed") or type(retry) is not bool:
         raise ValueError("Terminal execution status required")
     if status == "succeeded":
-        if error_type is not None or error_detail is not None:
-            raise ValueError("Succeeded execution cannot store an error")
-        result = checked(RESULT_PATH, result)
-        error_type = None
-        error_detail = None
+        if error_type is not None or error_detail is not None or retry:
+            raise ValueError("Successful execution cannot store an error or retry")
+        checked(DIGEST, result_sha256)
+        if result != f"outputs/{exec_id}.json":
+            raise ValueError("Result path must match the execution")
     else:
-        if result is not None:
+        if result is not None or result_sha256 is not None:
             raise ValueError("Failed execution stores the error, not a result path")
         error_type = checked(IDENTIFIER, error_type)
         error_detail = _plain(error_detail)
@@ -458,13 +457,21 @@ def close_execution(db, lease, exec_id, now, *, status, result=None, error_type=
             """UPDATE execution_records
                SET status=?, ended_at=?, result=?, error_type=?, error_detail=?
                WHERE exec_id=? AND tenant=? AND task_id=? AND attempt=? AND operation=?
-                 AND status='running' AND started_at<=?""",
+                 AND status='running' AND started_at<=?
+                 AND EXISTS (
+                   SELECT 1 FROM private_tasks
+                   WHERE tenant=? AND employee=? AND operation=? AND task_id=? AND input_sha256=?
+                     AND lease_token=? AND attempts=? AND status='leased'
+                     AND lease_started_at<=? AND lease_until>?
+                 )""",
             (status, now, result, error_type, error_detail, exec_id, lease.tenant,
-             lease.task_id, lease.attempt, lease.operation, now),
+             lease.task_id, lease.attempt, lease.operation, now, *lease_binding(lease), now, now),
         )
         if updated.rowcount != 1:
             raise TaskConflict("Execution is no longer running")
-        return exec_id
+        if status == "succeeded":
+            return complete(db, lease, result_sha256, now)
+        return fail(db, lease, now, retry=retry)
 
 
 def get_execution(db, *, tenant, exec_id):
@@ -521,25 +528,53 @@ def search_executions(db, *, tenant, employee, operation=None, status=None, erro
     return [_execution_dict(row) for row in rows]
 
 
+def _recover(db, tenant, employee, now, operation=None):
+    scope = (tenant, employee, operation, operation)
+    db.execute(
+        """UPDATE private_task_attempts SET state='expired', observed_closed_at=?
+           WHERE state='leased' AND (tenant, task_id, attempt) IN (
+             SELECT tenant, task_id, attempts FROM private_tasks
+             WHERE tenant=? AND employee=? AND (? IS NULL OR operation=?)
+               AND status='leased' AND lease_until<=?
+           )""",
+        (now, *scope, now),
+    )
+    db.execute(
+        """UPDATE private_tasks SET status=CASE
+                 WHEN deadline<=? OR attempts>=max_attempts
+                   OR lease_until+30*(1 << (attempts-1))>=deadline THEN 'failed' ELSE 'queued' END,
+               available_at=lease_until+30*(1 << (attempts-1)), lease_token=NULL,
+               lease_started_at=NULL, lease_until=NULL
+           WHERE tenant=? AND employee=? AND (? IS NULL OR operation=?)
+             AND status='leased' AND lease_until<=?""",
+        (now, *scope, now),
+    )
+    db.execute(
+        """UPDATE private_tasks SET status='failed'
+           WHERE tenant=? AND employee=? AND (? IS NULL OR operation=?)
+             AND status='queued' AND deadline<=?""",
+        (*scope, now),
+    )
+    # Match the expired attempt rather than whichever lease the task now holds.
+    return db.execute(
+        """UPDATE execution_records AS e
+           SET status='failed', ended_at=max(e.started_at, ?), error_type='LeaseExpired',
+               error_detail='Lease expired before a terminal receipt'
+           WHERE e.status='running' AND EXISTS (
+             SELECT 1 FROM private_tasks t
+             JOIN private_task_attempts a ON a.tenant=t.tenant AND a.task_id=t.task_id
+             WHERE t.tenant=? AND t.employee=? AND (? IS NULL OR t.operation=?)
+               AND t.tenant=e.tenant AND t.task_id=e.task_id AND a.attempt=e.attempt
+               AND a.state='expired' AND a.observed_closed_at<=?
+           )""",
+        (now, *scope, now),
+    ).rowcount
+
+
 def recover_expired_executions(db, *, tenant, employee, now):
-    """Mark observations whose worker lease ended. Task requeue stays in claim()."""
+    """Recover expired queue tasks and their execution observations together."""
     checked(IDENTIFIER, tenant)
     checked(IDENTIFIER, employee)
     check_utc_second(now)
     with transaction(db):
-        rows = db.execute(
-            """SELECT e.exec_id FROM execution_records e
-               JOIN private_tasks t ON t.tenant=e.tenant AND t.task_id=e.task_id
-               WHERE t.tenant=? AND t.employee=? AND e.status='running'
-                 AND t.status='leased' AND t.lease_until<=?""",
-            (tenant, employee, now),
-        ).fetchall()
-        for (exec_id,) in rows:
-            db.execute(
-                """UPDATE execution_records
-                   SET status='failed', ended_at=?, error_type='LeaseExpired',
-                       error_detail='Worker stopped before the lease ended'
-                   WHERE exec_id=? AND status='running'""",
-                (now, exec_id),
-            )
-        return len(rows)
+        return _recover(db, tenant, employee, now)

@@ -1,18 +1,21 @@
 """Phase 1A acceptance suite.
 
-Run with pytest or unittest. These tests do not make any Layer 1 item PASS on
+Run with unittest. These tests do not make any Layer 1 item PASS on
 Nexus; that requires the same checks on the Nexus host.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from threading import Barrier
+from threading import Barrier, Lock
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -20,8 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import adapter_dispatch as dispatch
 import deploy_verify_rollback as deploy
 import nexus_heartbeat as hb
-import nexus_worker as worker
 import private_task_ledger as ledger
+if sys.platform.startswith("linux"):
+    import nexus_worker as worker
 
 TENANT = "nexus"
 EMPLOYEE = "nexus-timer"
@@ -64,8 +68,7 @@ class Phase1A(unittest.TestCase):
     def succeed(self, db, lease, now):
         exec_id = ledger.open_execution(db, lease, now)
         rel = "outputs/" + exec_id + ".json"
-        ledger.complete(db, lease, "d" * 64, now)
-        ledger.close_execution(db, lease, exec_id, now, status="succeeded", result=rel)
+        ledger.close_execution(db, lease, exec_id, now, status="succeeded", result=rel, result_sha256="d" * 64)
         return exec_id
 
 
@@ -88,12 +91,15 @@ class ExecutionRecordTests(Phase1A):
         self.assertEqual(created["attempt"], 1)
         self.assertIsNone(created["ended_at"])
         rel = "outputs/" + exec_id + ".json"
-        ledger.close_execution(self.db, lease, exec_id, 1001, status="succeeded", result=rel)
+        ledger.close_execution(self.db, lease, exec_id, 1001, status="succeeded", result=rel, result_sha256="d" * 64)
         updated = ledger.get_execution(self.db, tenant=TENANT, exec_id=exec_id)
         self.assertEqual(updated["status"], "succeeded")
         self.assertEqual(updated["ended_at"], 1001)
         self.assertEqual(updated["result"], rel)
         self.assertIsNone(updated["error_type"])
+        self.assertEqual(ledger.task_state(
+            self.db, tenant=TENANT, employee=EMPLOYEE, operation=OPERATION, task_id=task_id,
+        ), "completed")
         found = ledger.search_executions(self.db, tenant=TENANT, employee=EMPLOYEE,
                                          operation=OPERATION, status="succeeded")
         self.assertEqual([row["exec_id"] for row in found], [exec_id])
@@ -113,33 +119,85 @@ class ExecutionRecordTests(Phase1A):
         def invoke(_params):
             calls["n"] += 1
             if calls["n"] == 1:
-                raise RuntimeError("forced failure")
+                raise hb.RetryableProbe("private exception text must stay out of the receipt")
             return {"ok": True}
 
         deadline = 20_000
         common = dict(tenant=TENANT, employee=EMPLOYEE, operation="nexus.retry",
                       idempotency_key="retry-job", params={"label": "retry"}, deadline=deadline,
                       invoke=invoke, output_dir=self.output, max_attempts=5)
-        first = hb.run_named(self.db, now=1000, **common)
+        first_times = iter((1000, 1005))
+        first = hb.run_named(self.db, now=1000, clock=lambda: next(first_times), **common)
         self.assertEqual(first["status"], "queued")
         self.assertEqual(first["attempt"], 1)
-        self.assertEqual(first["error_type"], "RuntimeError")
-        waiting = hb.run_named(self.db, now=1029, **common)
+        self.assertEqual(first["error_type"], "RetryableProbe")
+        waiting = hb.run_named(self.db, now=1034, clock=lambda: 1034, **common)
         self.assertEqual(waiting["status"], "waiting")
-        second = hb.run_named(self.db, now=1030, **common)
+        second_times = iter((1035, 1037))
+        second = hb.run_named(self.db, now=1035, clock=lambda: next(second_times), **common)
         self.assertEqual(second["status"], "succeeded")
         self.assertEqual(second["attempt"], 2)
         history = ledger.execution_history(self.db, tenant=TENANT, employee=EMPLOYEE,
                                            operation="nexus.retry", task_id=first["task_id"])
         self.assertEqual([row["attempt"] for row in history], [1, 2])
         self.assertEqual(history[0]["status"], "failed")
-        self.assertEqual(history[0]["error_detail"], "forced failure")
+        self.assertEqual(history[0]["error_detail"], "Local operation failed")
+        self.assertEqual(history[0]["ended_at"], 1005)
+        self.assertEqual(history[1]["ended_at"], 1037)
         self.assertEqual(history[1]["status"], "succeeded")
         self.assertTrue((self.output / (second["exec_id"] + ".json")).is_file())
         failed = ledger.search_executions(self.db, tenant=TENANT, employee=EMPLOYEE,
-                                          error_type="RuntimeError")
+                                           error_type="RetryableProbe")
         self.assertEqual(failed[0]["exec_id"], first["exec_id"])
         self.assertNotEqual(history[0]["exec_id"], history[1]["exec_id"])
+
+    def test_open_and_terminal_execution_are_fenced_by_the_authoritative_lease(self):
+        self.submit("fence")
+        lease = self.claim()
+        with self.assertRaises(ledger.TaskConflict):
+            ledger.open_execution(self.db, lease, 999)
+        exec_id = ledger.open_execution(self.db, lease, 1000)
+        with self.assertRaises(ledger.TaskConflict):
+            ledger.open_execution(self.db, lease, 1001)
+        with self.assertRaises(ledger.TaskConflict):
+            ledger.complete(self.db, lease, "d" * 64, 1001)
+        for holder, when in ((replace(lease, token="x" * 32), 1001), (lease, 1030)):
+            with self.subTest(when=when), self.assertRaises(ledger.TaskConflict):
+                ledger.close_execution(
+                    self.db, holder, exec_id, when, status="succeeded",
+                    result=f"outputs/{exec_id}.json", result_sha256="d" * 64,
+                )
+        self.assertIsNone(self.claim(now=1030))
+        self.assertEqual(ledger.get_execution(self.db, tenant=TENANT, exec_id=exec_id)["error_type"], "LeaseExpired")
+        self.assertEqual(self.claim(now=1060).attempt, 2)
+
+    def test_expired_work_sweeps_even_when_a_different_task_is_requested(self):
+        expired = self.submit("expired", now=1000, deadline=1040)
+        old = self.claim(task_id=expired, lease_seconds=10)
+        exec_id = ledger.open_execution(self.db, old, 1000)
+        current = self.submit("current", now=1040)
+        fresh = self.claim(now=1040, task_id=current, max_leased=1)
+        self.assertEqual(fresh.task_id, current)
+        self.assertEqual(ledger.task_state(
+            self.db, tenant=TENANT, employee=EMPLOYEE, operation=OPERATION, task_id=expired,
+        ), "failed")
+        self.assertEqual(ledger.get_execution(self.db, tenant=TENANT, exec_id=exec_id)["status"], "failed")
+
+    def test_duplicate_success_requires_bound_output_bytes(self):
+        invokes = []
+
+        def invoke(_params):
+            invokes.append(True)
+            return {"ok": True}
+
+        spec = dict(tenant=TENANT, employee=EMPLOYEE, operation=OPERATION, idempotency_key="missing-evidence",
+                    params={}, now=1000, deadline=2000, invoke=invoke, output_dir=self.output, clock=lambda: 1000)
+        first = hb.run_named(self.db, **spec)
+        self.assertEqual(first["status"], "succeeded")
+        self.assertTrue(hb.run_named(self.db, **spec)["duplicate"])
+        (self.output / (first["exec_id"] + ".json")).write_text('{"ok":false}\n', encoding="utf-8")
+        self.assertEqual(hb.run_named(self.db, **spec)["status"], "evidence_missing")
+        self.assertEqual(invokes, [True])
 
 
 class QueueTests(Phase1A):
@@ -217,6 +275,7 @@ class QueueTests(Phase1A):
             others = [item for item in done if item.task_id != killed]
             self.assertTrue(all(item.attempt == 1 for item in others))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires the Linux worker")
     def test_worker_startup_records_expired_lease(self):
         self.submit("startup-job", now=100, deadline=9_000_000_000)
         lease = self.claim(now=100, lease_seconds=30)
@@ -232,6 +291,7 @@ class QueueTests(Phase1A):
 
 
 class SchedulerTests(Phase1A):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux host metrics")
     def test_heartbeat_slots_write_three_execution_records(self):
         timer = Path(__file__).resolve().parents[1] / "systemd" / "commandos-heartbeat.timer"
         service = Path(__file__).resolve().parents[1] / "systemd" / "commandos-heartbeat.service"
@@ -240,12 +300,13 @@ class SchedulerTests(Phase1A):
         start = 1_800_000_000
         ids = []
         for step in range(3):
-            result = hb.run_heartbeat(self.db, start + step * hb.INTERVAL, self.output, self.root,
-                                      system_runner=lambda unit: "active")
+            now = start + step * hb.INTERVAL
+            result = hb.run_heartbeat(self.db, now, self.output, self.root,
+                                      system_runner=lambda unit: "active", clock=lambda: now)
             self.assertEqual(result["status"], "succeeded")
             ids.append(result["exec_id"])
         duplicate = hb.run_heartbeat(self.db, start + 10, self.output, self.root,
-                                     system_runner=lambda unit: "active")
+                                     system_runner=lambda unit: "active", clock=lambda: start + 10)
         self.assertTrue(duplicate["duplicate"])
         self.assertEqual(duplicate["exec_id"], ids[0])
         rows = ledger.search_executions(self.db, tenant=TENANT, employee=EMPLOYEE,
@@ -253,12 +314,13 @@ class SchedulerTests(Phase1A):
         self.assertEqual(len(rows), 3)
         self.assertEqual(len(set(ids)), 3)
         payload = json.loads((self.output / (ids[0] + ".json")).read_text(encoding="utf-8"))
-        self.assertEqual(payload["report"]["spend_usd"], 0)
+        self.assertIsNone(payload["report"].get("spend_usd"))
         self.assertGreater(payload["probe"]["memory_available_bytes"], 0)
         self.assertGreater(payload["report"]["disk_free_bytes"], 0)
         self.assertIn("queue_depth", payload["report"])
 
-    def test_resource_report_includes_capacity_queue_and_zero_spend(self):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux host metrics")
+    def test_resource_report_includes_capacity_queue_and_unknown_spend(self):
         self.submit("depth-check")
         report = hb.resource_report(self.db, tenant=TENANT, employee=EMPLOYEE, root=self.root,
                                     runner=lambda unit: "active")
@@ -267,13 +329,106 @@ class SchedulerTests(Phase1A):
         self.assertGreater(report["disk_free_bytes"], 0)
         self.assertGreater(report["uptime_seconds"], 0)
         self.assertGreaterEqual(report["queue_depth"], 1)
-        self.assertEqual(report["spend_usd"], 0)
+        self.assertIsNone(report.get("spend_usd"))
         reply = worker.public_reply("healthcheck", "passed", report)
         for label in ("CPU:", "RAM_total_bytes:", "RAM_available_bytes:", "Disk_free_bytes:",
-                      "Uptime_seconds:", "OS:", "Systemd:", "Revision: " + "a" * 40, "Spend_usd: 0"):
+                      "Uptime_seconds:", "OS:", "Systemd:", "Revision: " + "a" * 40, "Spend_usd: unknown"):
             self.assertIn(label, reply)
         self.assertNotIn("token", reply.lower())
 
+    def test_retry_uses_same_slot_and_later_ticks_retire_expired_slots(self):
+        start = 1_800_000_000
+        with patch.object(hb, "resource_report", return_value={"queue_depth": 1}):
+            adapter = SimpleNamespace(run=lambda _: {"cpu_count": 1})
+            adapters = {"adapter_resource_probe": adapter}
+            with patch.object(adapter, "run", side_effect=hb.RetryableProbe("fixture")):
+                first = hb.run_heartbeat(self.db, start, self.output, self.root, adapters, clock=lambda: start)
+                self.assertEqual(first["status"], "queued")
+                self.assertEqual(
+                    hb.run_heartbeat(self.db, start + 29, self.output, self.root, adapters,
+                                     clock=lambda: start + 29)["status"], "waiting",
+                )
+            resumed = hb.run_heartbeat(self.db, start + 30, self.output, self.root, adapters,
+                                       clock=lambda: start + 30)
+            self.assertEqual((resumed["task_id"], resumed["attempt"]), (first["task_id"], 2))
+            following = start + hb.INTERVAL
+            with patch.object(adapter, "run", side_effect=hb.RetryableProbe("fixture")):
+                old = hb.run_heartbeat(self.db, following, self.output, self.root, adapters,
+                                       clock=lambda: following)
+            self.assertEqual(old["status"], "queued")
+            latest = following + hb.INTERVAL
+            self.assertEqual(
+                hb.run_heartbeat(self.db, latest, self.output, self.root, adapters,
+                                 clock=lambda: latest)["status"], "succeeded",
+            )
+            self.assertEqual(ledger.task_state(
+                self.db, tenant=TENANT, employee=EMPLOYEE, operation=hb.HEARTBEAT, task_id=old["task_id"],
+            ), "failed")
+            self.assertEqual(ledger.queue_depth(self.db, tenant=TENANT, employee=EMPLOYEE), 0)
+
+    def test_owner_probe_retry_and_restart_only_use_bound_safe_input(self):
+        adapters = {"adapter_resource_probe": SimpleNamespace(run=lambda params: {"label": params["label"]})}
+        retry = hb.submit_probe(self.db, key="retry-a", mode="retry-proof", now=1000, deadline=2000)
+        recovery = hb.submit_probe(self.db, key="restart-b", mode="recovery-proof", now=1001, deadline=2000)
+        first = hb.work_probe(self.db, now=1001, output_dir=self.output, clock=lambda: 1001, adapters=adapters)
+        self.assertEqual((first["task_id"], first["status"]), (retry, "queued"))
+
+        def interrupt(_sleep):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            hb.work_probe(self.db, now=1002, output_dir=self.output, clock=lambda: 1002,
+                          wait=interrupt, adapters=adapters)
+        self.db.close()
+        with closing(sqlite3.connect(self.path)) as db:
+            ledger.initialize(db)
+            for when, expected in ((1031, retry), (1047, recovery)):
+                result = hb.work_probe(db, now=when, output_dir=self.output, clock=lambda: when,
+                                       wait=lambda _: None, adapters=adapters)
+                self.assertEqual((result["task_id"], result["status"], result["attempt"]), (expected, "succeeded", 2))
+            history = ledger.execution_history(
+                db, tenant=TENANT, employee=hb.PROBE_EMPLOYEE, operation=hb.PROBE, task_id=recovery,
+            )
+            self.assertEqual([row["status"] for row in history], ["failed", "succeeded"])
+            self.assertEqual(history[0]["error_type"], "LeaseExpired")
+            self.assertEqual(hb.work_probe(db, now=1050, output_dir=self.output)["status"], "idle")
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX process locks")
+    def test_automatic_probe_workers_drain_five_jobs_under_real_parallel_bound(self):
+        workers_ready = Barrier(2)
+        guard = Lock()
+        live = {"running": 0, "peak": 0, "total": 0}
+        for number in range(5):
+            hb.submit_probe(self.db, key=f"normal-{number}", mode="normal", now=1000, deadline=2000)
+
+        def measured_probe(_adapters, name, params):
+            self.assertEqual((name, params), ("adapter_resource_probe", {"label": "owner-probe"}))
+            with guard:
+                live["running"] += 1
+                live["total"] += 1
+                live["peak"] = max(live["peak"], live["running"])
+                first_two = live["total"] <= 2
+            try:
+                if first_two:
+                    workers_ready.wait(timeout=8)
+                return {"cpu_count": 1}
+            finally:
+                with guard:
+                    live["running"] -= 1
+
+        provider = "nexus-timer-probe." + "a" * 32
+        with patch.object(hb, "utc_now", return_value=1000), patch.object(hb.dispatch, "run", measured_probe):
+            result = hb.drain_probes(self.path, self.state, self.output, provider)
+        self.assertEqual(result, {"succeeded": 5})
+        self.assertEqual(live, {"running": 0, "peak": 2, "total": 5})
+        rows = self.db.execute("SELECT DISTINCT execution_provider FROM private_task_attempts").fetchall()
+        self.assertEqual(rows, [(provider,)])
+
+    def test_systemd_execution_identity_has_distinct_manual_values(self):
+        with patch.dict(os.environ, {"INVOCATION_ID": "a" * 32}):
+            self.assertEqual(hb.systemd_provider("probe"), "nexus-timer-probe." + "a" * 32)
+        with patch.dict(os.environ, {"INVOCATION_ID": "unavailable"}):
+            self.assertEqual(hb.systemd_provider("probe"), "nexus-default-probe")
 
 class AdapterTests(Phase1A):
     def test_new_adapter_file_runs_without_editing_dispatcher(self):
@@ -290,11 +445,12 @@ class AdapterTests(Phase1A):
         loaded = dispatch.load(directory, names)
         self.assertEqual(dispatch.run(loaded, "phase1_echo", {"value": "phase1"}), {"echo": "phase1"})
         self.assertNotIn("phase1_echo", Path(dispatch.__file__).read_text(encoding="utf-8"))
-        sample = dispatch.load(Path(dispatch.__file__).resolve().parent, dispatch.default_names())
-        probed = dispatch.run(sample, "adapter_resource_probe", {})
-        self.assertGreater(probed["memory_available_bytes"], 0)
-        self.assertGreater(probed["disk_free_bytes"], 0)
-        self.assertEqual(probed["label"], "nexus")
+        if sys.platform.startswith("linux"):
+            sample = dispatch.load(Path(dispatch.__file__).resolve().parent, dispatch.default_names())
+            probed = dispatch.run(sample, "adapter_resource_probe", {})
+            self.assertGreater(probed["memory_available_bytes"], 0)
+            self.assertGreater(probed["disk_free_bytes"], 0)
+            self.assertEqual(probed["label"], "nexus")
 
 
 class DeployTests(Phase1A):

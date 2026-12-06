@@ -20,10 +20,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
-      - name: Phase 1A acceptance (pytest)
-        run: |
-          python3 -m pip install --user --break-system-packages --disable-pip-version-check pytest
-          python3 -m pytest tests/acceptance_l1.py -q
-
       - name: Stage exact CI commit and rerun candidate tests
         run: python3 scripts/stage_release.py --repo . --commit "$GITHUB_SHA" --releases "$RUNNER_TEMP/commandos-releases"

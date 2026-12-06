@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Plan a tagged revision, then keep it or restore the previous one.
-
-Dry-run is the default. It does not write desired-commit, call systemd, fetch,
-or change the Nexus release controller. --apply-staging only swaps a staging
-root's installed-commit marker and restores it when verify returns false.
-Production activation stays on the existing release controller.
-"""
+"""Plan a tagged or pinned transition without changing Nexus."""
 import argparse
 import json
 import os
@@ -79,7 +73,7 @@ def _write_marker(path, revision):
 
 
 def apply_staging(root, target, previous, verify):
-    """Rehearse verify-or-rollback on a staging root. Never writes desired-commit."""
+    """Exercise marker changes in a fixture. This does not test runtime rollback."""
     target, previous = _sha(target), _sha(previous)
     if target == previous:
         raise ValueError("Refusing identical revisions")
@@ -112,27 +106,11 @@ def main(argv=None):
     parser.add_argument("--commit")
     parser.add_argument("--previous-tag")
     parser.add_argument("--previous")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true")
-    mode.add_argument("--apply-staging", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
-    if args.apply_staging:
-        if args.tag:
-            target = resolve_tag(args.repo, args.tag)
-        else:
-            target = resolve_commit(args.repo, args.commit)
-        if args.previous_tag:
-            previous = resolve_tag(args.repo, args.previous_tag)
-        elif args.previous:
-            previous = _sha(args.previous)
-        else:
-            previous = _sha((args.root / "runtime" / "installed-commit").read_text().strip())
-        # Success means the marker now names the target. Failure rollback is apply_staging(verify=False).
-        result = apply_staging(args.root, target, previous, lambda: True)
-    else:
-        result = dry_run(args.repo, args.root, tag=args.tag, commit=args.commit,
-                         previous_tag=args.previous_tag, previous=args.previous)
+    result = dry_run(args.repo, args.root, tag=args.tag, commit=args.commit,
+                     previous_tag=args.previous_tag, previous=args.previous)
     print(json.dumps(result, sort_keys=True))
     return 0
 
