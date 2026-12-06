@@ -9,7 +9,12 @@ python3 -m py_compile "$repo/scripts/nexus_worker.py" "$repo/scripts/oci_discove
   "$repo/scripts/private_task_ledger.py" "$repo/scripts/private_task_broker.py" \
   "$repo/scripts/private_task_transport.py" "$repo/scripts/nexus_heartbeat.py" \
   "$repo/scripts/adapter_dispatch.py" "$repo/scripts/adapter_registry.py" \
-  "$repo/scripts/adapter_resource_probe.py" "$repo/scripts/deploy_verify_rollback.py"
+  "$repo/scripts/adapter_resource_probe.py" "$repo/scripts/adapter_credentials.py" \
+  "$repo/scripts/adapter_cloudflare.py" "$repo/scripts/adapter_email.py" \
+  "$repo/scripts/adapter_ai.py" "$repo/scripts/adapter_web.py" \
+  "$repo/scripts/adapter_drive.py" "$repo/scripts/adapter_inventory.py" \
+  "$repo/scripts/adapter_oci_usage.py" "$repo/scripts/adapter_live.py" \
+  "$repo/scripts/deploy_verify_rollback.py"
 python3 -m unittest discover -s "$repo/tests" -v
 install -d -m 700 "$root/runtime" "$root/state" "$HOME/.config/systemd/user"
 # Pause any prior timer before replacing the installed, reviewed worker.
@@ -24,6 +29,10 @@ install -m 700 "$repo/scripts/nexus_heartbeat.py" "$root/runtime/nexus_heartbeat
 install -m 700 "$repo/scripts/adapter_dispatch.py" "$root/runtime/adapter_dispatch.py"
 install -m 700 "$repo/scripts/adapter_registry.py" "$root/runtime/adapter_registry.py"
 install -m 700 "$repo/scripts/adapter_resource_probe.py" "$root/runtime/adapter_resource_probe.py"
+for name in adapter_credentials adapter_cloudflare adapter_email adapter_ai adapter_web \
+  adapter_drive adapter_inventory adapter_oci_usage adapter_live; do
+  install -m 700 "$repo/scripts/$name.py" "$root/runtime/$name.py"
+done
 git -C "$repo" rev-parse HEAD > "$root/runtime/installed-commit"
 cat > "$HOME/.config/systemd/user/commandos-nexus.service" <<'EOF'
 [Unit]

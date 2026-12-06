@@ -16,7 +16,9 @@ RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
            "private_task_ledger.py", "private_task_broker.py", "private_task_transport.py",
            "archive_transfer.py", "archive_ingest.py",
            "adapter_dispatch.py", "adapter_registry.py", "adapter_resource_probe.py",
-           "nexus_heartbeat.py")
+           "adapter_credentials.py", "adapter_cloudflare.py", "adapter_email.py",
+           "adapter_ai.py", "adapter_web.py", "adapter_drive.py", "adapter_inventory.py",
+           "adapter_oci_usage.py", "adapter_live.py", "nexus_heartbeat.py")
 HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
 FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "scripts/stage_release.py", "scripts/activate_release.py",
@@ -28,7 +30,7 @@ FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "tests/test_private_task_transport.py", "tests/test_stage_release.py",
          "tests/test_capability_catalog.py", "tests/test_resource_headroom.py",
          "tests/test_execution_router.py", "tests/test_integration_demo.py",
-         "tests/test_activate_release.py", "tests/test_nexus_worker.py")
+         "tests/test_activate_release.py", "tests/test_phase1b.py", "tests/test_nexus_worker.py")
 
 
 def git(repo, *args):
