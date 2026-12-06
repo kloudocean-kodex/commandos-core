@@ -3,3 +3,18 @@ Independent user timer, local owner-approved full SHA, five-minute reconciliatio
 
 ## Controller compatibility attestation (read-only)
 Before controller maintenance or activation of a candidate with a changed release allowlist, run from a reviewed local checkout: `python3 scripts/release_controller_attestation.py --repo . --commit FULL_REVIEWED_SHA`. This compares the four installed controller modules byte-for-byte with the pinned reference, reports the separate runtime marker and categorizes existing transaction/desired state without executing installed code. A mismatch or missing module is not an upgrade instruction; do not activate with an incompatible controller. Keep the report private. This is a point-in-time file attestation, not an authenticated remote execution path, service check, or proof of authorization. A pending transaction requires recovery before maintenance. An independent, reviewed controller upgrade with backup and restart verification remains required. No public issue shell or automatic controller replacement is introduced.
+
+## Maintenance for an installed controller
+
+After CI and operator review of both exact module revisions, run from the reviewed checkout as the existing Nexus user:
+
+```bash
+python3 scripts/maintain_release_controller.py --repo . \
+  --previous FULL_INSTALLED_MODULE_SHA --candidate FULL_REVIEWED_MODULE_SHA
+```
+
+Attest the current modules first. Keep the existing runtime approval unchanged during the maintenance window. Maintenance requires the same reviewed systemd unit files in both revisions and on the host, no release job in progress, and no outstanding runtime approval or pending transaction. It changes just the module directory and keeps the previous directory in a private backup. The Linux filesystem must support atomic directory exchange.
+
+The command attests the replacement, checks the service, restarts the timer and rolls back the module exchange if verification fails. It keeps the same runtime marker. For an operator-initiated rollback, reverse the two reviewed revisions and run the same command. Preserve the backup and result until the next independent recovery test.
+
+If the maintenance process is killed before it can restart the timer, attest the live module directory against both reviewed revisions and check the transaction state. Confirm which complete revision is present, then run `systemctl --user start commandos-release.timer` and check its status. If neither revision attests, inspect the preserved exchange directory before starting the timer. The timer remains enabled through the maintenance window, including across a reboot.
