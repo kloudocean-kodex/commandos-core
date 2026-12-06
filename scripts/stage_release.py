@@ -18,7 +18,8 @@ RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
            "adapter_dispatch.py", "adapter_registry.py", "adapter_resource_probe.py",
            "adapter_credentials.py", "adapter_cloudflare.py", "adapter_email.py",
            "adapter_ai.py", "adapter_web.py", "adapter_drive.py", "adapter_inventory.py",
-           "adapter_oci_usage.py", "adapter_live.py", "nexus_heartbeat.py")
+           "adapter_oci_usage.py", "adapter_dashboard.py", "adapter_live.py",
+           "dashboard_snapshot.py", "nexus_heartbeat.py")
 HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
 FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "scripts/stage_release.py", "scripts/activate_release.py",

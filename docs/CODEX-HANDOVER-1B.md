@@ -25,23 +25,29 @@ Create these as the Nexus user. Mode `0600`, owner only, no group or world acces
 | OpenRouter free tier | `openrouter.key` | `OPENROUTER_API_KEY` | No. Absent means that provider is skipped |
 | Pollinations | none | none | No key |
 | Drive | existing `~/.config/rclone/rclone.conf` remote `commandos-drive` | none | Yes |
-| OCI usage | instance principal already on the host | none | No new key. Unauthorized returns `unknown: not authorized` |
+| OCI usage | instance principal already on the host, plus `oci-tenancy-ocid` | `OCI_TENANCY_OCID` | The owner has applied the read-only usage policy. A 404 or unauthorized response is still `unknown: not authorized` |
 | Web render | none | none | Install Chromium separately; no secret |
 
 The Cloudflare token only needs account read and Workers KV edit on one account. It must not be allowed to edit zones or DNS. This code never calls a zone or DNS write.
 
 SMTP sends only to the single allow-listed address and defaults to dry-run. Do not put a second address in the file.
 
-## Optional read-only OCI policy
+## OCI usage policy
 
-Do not apply this. It is the statement an owner would add later, after substituting the real group name:
+The owner has applied this read-only policy. Do not edit it from this revision:
 
 ```
 Allow group CommandOSUsageRead to read usage-reports in tenancy
 Allow group CommandOSUsageRead to read usage-budgets in tenancy
 ```
 
-Until that exists, the usage adapter reports `unknown: not authorized` and `spend_usd` null.
+A successful Cost and Usage response is parsed into currency, UTC period start and end, amount, query time, and the note that OCI billing can lag up to 48 hours. Nexus reported HTTP 200 for 5 Dec UTC as SGD 0.00. `spend_usd` stays null unless the currency is USD; the amount is stored with its own currency. A 404 or unauthorized response remains `unknown: not authorized`.
+
+## Dashboard snapshot
+
+`python3 -B scripts/dashboard_snapshot.py` writes `~/commandos/state/dashboard-snapshot.json` mode 0600. It reads the ledger with SQLite `mode=ro` and does not include secrets, message bodies, filenames, or archive contents. A heartbeat older than 15 minutes is marked `stale`.
+
+The worker still refreshes `~/commandos/state/index.html`. Point the existing loopback static server at that same directory and request `/dashboard-snapshot.json`. If the server is already `python3 -m http.server` bound to `127.0.0.1` with its document root at `~/commandos/state`, the snapshot URL is `http://127.0.0.1:<port>/dashboard-snapshot.json`. Do not change the worker or the release controller to serve it.
 
 ## Playwright on Nexus
 
@@ -55,11 +61,13 @@ The script uses `pip install --user playwright` and `python3 -m playwright insta
 
 ## Live checks
 
-Each command writes one execution record under `~/commandos/state/outputs` and prints only `status`, `exec_id`, and `attempt`.
+Each command writes an execution record under `~/commandos/state/outputs`. A `BLOCKED` or failed adapter result is a failed record: the reason is in `error_detail` and in the output JSON, not a successful row. The same idempotency key does not open another attempt after a terminal result. A retryable failure stays queued and the next run uses the next attempt number.
+
+SMTP still defaults to dry-run. A live send must pass `--to` equal to the single allow-listed address. Missing, extra, or header-injected recipients are rejected.
 
 ```bash
 python3 -B scripts/adapter_live.py --adapter adapter_cloudflare --mode live
-python3 -B scripts/adapter_live.py --adapter adapter_email --mode dry-run --provider gmail
+python3 -B scripts/adapter_live.py --adapter adapter_email --mode dry-run --provider gmail --to OWNER@example.com
 python3 -B scripts/adapter_live.py --adapter adapter_email --mode live --action headers --provider gmail
 python3 -B scripts/adapter_live.py --adapter adapter_ai --mode live
 python3 -B scripts/adapter_live.py --adapter adapter_web --mode offline
@@ -67,11 +75,12 @@ python3 -B scripts/adapter_live.py --adapter adapter_drive --action quota
 python3 -B scripts/adapter_live.py --adapter adapter_drive --action read --file-id 1a1CMMbU5e1Fxtk0bWbTtW55qxZbfea-O
 python3 -B scripts/adapter_live.py --adapter adapter_inventory --mode export-plan
 python3 -B scripts/adapter_live.py --adapter adapter_oci_usage --mode live
+python3 -B scripts/dashboard_snapshot.py
 ```
 
 Drive `read` needs a file id. For the export, the id is `1a1CMMbU5e1Fxtk0bWbTtW55qxZbfea-O`. The inventory export plan is dry-run: it checks that free disk is at least 2.5 times the stated 5.34 GiB size, keeps the original read-only, and does not copy. A member sha256 manifest is computed only for a local zip the tests already have. Do not start the 5.34 GiB copy from this revision.
 
-Email SMTP live send is `adapter_live.py --adapter adapter_email --mode live --provider gmail` and only after the allow-list file contains the owner's address. Leave the evidence run on dry-run.
+Email SMTP live send is `adapter_live.py --adapter adapter_email --mode live --provider gmail --to OWNER@example.com` and only when that address is the single allow-list entry. Leave the evidence run on dry-run. Replace `OWNER@example.com` with the real address locally; do not commit it.
 
 Web rendering, after Chromium installs:
 

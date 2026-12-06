@@ -16,6 +16,7 @@ import adapter_ai as ai
 import adapter_cloudflare as cf
 import adapter_dispatch as dispatch
 import adapter_drive as drive
+import dashboard_snapshot
 import adapter_email as mail
 import adapter_inventory as inventory
 import adapter_live as live
@@ -91,10 +92,25 @@ class Phase1B(unittest.TestCase):
         result = cf.rehearse("cf-test-token", transport, 1700000000)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["zones"], 2)
+        self.assertEqual(result["cleanup"], "ok")
+        self.assertIsNone(result["leftover_id"])
         self.assertTrue(result["kv_deleted"])
         self.assertEqual(result["zone_writes"], 0)
         self.assertFalse(any(path.startswith("/zones/") or "dns" in path for _, path in seen))
         self.assertNotIn("cf-test-token", json.dumps(result))
+        again = []
+
+        def second(method, path, body, token):
+            again.append((method, path, body if isinstance(body, dict) else None))
+            return transport(method, path, body, token)
+
+        other = cf.rehearse("cf-test-token", second, 1700000000)
+        self.assertEqual(other["cleanup"], "ok")
+        posted = [body["title"] for method, path, body in again if method == "POST" and isinstance(body, dict)]
+        self.assertEqual(len(posted), 1)
+        self.assertNotEqual(posted[0], "commandos-l1-04-test-1700000000")
+        self.assertTrue(posted[0].startswith("commandos-l1-04-test-1700000000-"))
+        self.assertNotIn("cf-test-token", json.dumps(other))
         missing = cf.run({"mode": "live"})
         self.assertEqual(missing, {"status": "BLOCKED", "reason": "cloudflare token file is missing"})
         owner_file(self.config / "cloudflare.token", "super-secret-token", 0o644)
@@ -114,6 +130,12 @@ class Phase1B(unittest.TestCase):
         self.assertFalse(dry["sent"])
         self.assertEqual(mail.prepare_send("gmail", "other@example.com", "dry-run")["status"], "rejected")
         self.assertEqual(mail.prepare_send("gmail", "owner@example.com", "live")["status"], "BLOCKED")
+        self.assertEqual(mail.prepare_send("gmail", None, "dry-run")["status"], "rejected")
+        self.assertEqual(mail.prepare_send("gmail", " Owner@Example.com ", "dry-run")["to"], "owner@example.com")
+        self.assertEqual(mail.prepare_send("gmail", ["owner@example.com"], "dry-run")["status"], "rejected")
+        self.assertEqual(mail.prepare_send("gmail", "owner@example.com,evil@example.com", "live")["status"], "rejected")
+        self.assertEqual(mail.prepare_send("gmail", "owner@example.com\r\nBcc: evil@example.com", "live")["sent"], False)
+        self.assertEqual(mail.send_live("gmail", "owner@example.com", "Hello\r\nBcc: evil@example.com")["status"], "rejected")
         parsed = mail.parse_headers(b"From: Owner <owner@example.com>\nSubject: Hello\nDate: Tue, 1 Jan 2026 00:00:00 +0000\n\nbody secret")
         self.assertEqual(parsed["headers"]["subject"], "Hello")
         self.assertNotIn("body", parsed["headers"])
@@ -127,14 +149,21 @@ class Phase1B(unittest.TestCase):
                 pass
             def login(self, user, password):
                 self.user = user
-            def sendmail(self, sender, recipients, message):
-                FakeSMTP.recipients = recipients
+            def send_message(self, message):
+                FakeSMTP.message = message
             def quit(self):
                 pass
 
-        sent = mail.send_live("gmail", "owner@example.com", "ping", smtp_factory=FakeSMTP)
+        sent = mail.send_live("gmail", " Owner@Example.com ", "ping", smtp_factory=FakeSMTP)
         self.assertEqual(sent["status"], "ok")
-        self.assertEqual(FakeSMTP.recipients, ["owner@example.com"])
+        self.assertEqual(sent["to"], "owner@example.com")
+        self.assertEqual(FakeSMTP.message["To"], "owner@example.com")
+        self.assertEqual(FakeSMTP.message["From"], "owner@example.com")
+        self.assertEqual(FakeSMTP.message["Subject"], "ping")
+        self.assertTrue(FakeSMTP.message["Date"])
+        self.assertTrue(FakeSMTP.message["Message-ID"])
+        self.assertIn("CommandOS phase 1B mail check.", FakeSMTP.message.get_content())
+        self.assertNotIn("dry path", FakeSMTP.message.as_string())
         self.assertNotIn("app-password-value", json.dumps(sent))
 
     def test_ai_fallback_quota_and_prompt_limit(self):
@@ -288,16 +317,182 @@ class Phase1B(unittest.TestCase):
         with sqlite3.connect(database) as db:
             ledger.initialize(db)
             result = live.record(db, output, "adapter_cloudflare", {"mode": "live"}, 1_800_000_000,
-                                 key="l1b-cloudflare-live")
-        self.assertEqual(result["status"], "succeeded")
+                                 key="l1b-cloudflare-live", deadline=1_800_003_600)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["adapter_status"], "BLOCKED")
+        self.assertEqual(result["attempt"], 1)
         payload = json.loads((output / (result["exec_id"] + ".json")).read_text(encoding="utf-8"))
         self.assertEqual(payload["status"], "BLOCKED")
         with sqlite3.connect(database) as db:
             ledger.initialize(db)
             row = ledger.get_execution(db, tenant="nexus", exec_id=result["exec_id"])
-        self.assertEqual(row["status"], "succeeded")
-        self.assertEqual(row["operation"], "adapter_cloudflare")
-        self.assertEqual(row["attempt"], 1)
+            again = live.record(db, output, "adapter_cloudflare", {"mode": "live"}, 1_800_000_100,
+                                key="l1b-cloudflare-live", deadline=1_800_003_600)
+            history = ledger.execution_history(
+                db, tenant="nexus", employee="nexus-adapter", operation="adapter_cloudflare",
+                task_id=result["task_id"])
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["error_type"], "Blocked")
+        self.assertEqual(row["error_detail"], payload["reason"])
+        self.assertEqual(again["status"], "failed")
+        self.assertEqual(len(history), 1)
+
+    def test_cloudflare_deletes_namespace_when_put_fails(self):
+        deleted = []
+
+        def transport(method, path, body, token):
+            if method == "GET" and path == "/accounts":
+                return 200, {"result": [{"id": "c" * 32}]}
+            if method == "GET" and path == "/zones":
+                return 200, {"result": []}
+            if method == "POST":
+                return 200, {"result": {"id": "d" * 32}}
+            if method == "PUT":
+                return 500, {}
+            if method == "DELETE":
+                deleted.append(path)
+                return 200, {}
+            if method == "GET":
+                return 404, {}
+            raise AssertionError(path)
+
+        result = cf.rehearse("cf-test-token", transport, 42)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["cleanup"], "ok")
+        self.assertIsNone(result["leftover_id"])
+        self.assertTrue(deleted)
+        self.assertNotIn("cf-test-token", json.dumps(result))
+
+        def stuck(method, path, body, token):
+            if method == "GET" and path == "/accounts":
+                return 200, {"result": [{"id": "c" * 32}]}
+            if method == "GET" and path == "/zones":
+                return 200, {"result": []}
+            if method == "POST":
+                return 200, {"result": {"id": "e" * 32}}
+            if method == "PUT":
+                return 500, {}
+            if method == "DELETE":
+                return 500, {}
+            raise AssertionError(path)
+
+        failed = cf.rehearse("cf-test-token", stuck, 43)
+        self.assertEqual(failed["cleanup"], "failed")
+        self.assertEqual(failed["leftover_id"], "e" * 32)
+        self.assertNotIn("cf-test-token", json.dumps(failed))
+
+    def test_live_retry_is_idempotent_and_keeps_attempt_numbers(self):
+        output = Path(self.tmp.name) / "retry-outputs"
+        database = Path(self.tmp.name) / "retry.sqlite3"
+        calls = {"n": 0}
+
+        def invoke(_params):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"status": "failed", "reason": "temporary lookup failure", "retry": True}
+            return {"status": "ok", "text": "pong"}
+
+        with sqlite3.connect(database) as db:
+            ledger.initialize(db)
+            first = live.record(db, output, "adapter_ai", {"mode": "live"}, 5000, key="l1b-retry",
+                                deadline=9000, invoke=invoke)
+            self.assertEqual(first["status"], "queued")
+            self.assertEqual(first["attempt"], 1)
+            waiting = live.record(db, output, "adapter_ai", {"mode": "live"}, 5029, key="l1b-retry",
+                                  deadline=9000, invoke=invoke)
+            self.assertEqual(waiting["status"], "waiting")
+            second = live.record(db, output, "adapter_ai", {"mode": "live"}, 5030, key="l1b-retry",
+                                 deadline=9000, invoke=invoke)
+            self.assertEqual(second["status"], "succeeded")
+            self.assertEqual(second["attempt"], 2)
+            third = live.record(db, output, "adapter_ai", {"mode": "live"}, 5100, key="l1b-retry",
+                                deadline=9000, invoke=invoke)
+            history = ledger.execution_history(
+                db, tenant="nexus", employee="nexus-adapter", operation="adapter_ai", task_id=first["task_id"])
+        self.assertTrue(third.get("duplicate"))
+        self.assertEqual([row["attempt"] for row in history], [1, 2])
+        self.assertEqual(history[0]["status"], "failed")
+        self.assertEqual(history[0]["error_type"], "Failed")
+        self.assertEqual(history[0]["error_detail"], "temporary lookup failure")
+        self.assertEqual(history[1]["status"], "succeeded")
+        saved = json.loads((output / (first["exec_id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(saved["reason"], "temporary lookup failure")
+
+    def test_oci_success_keeps_currency_and_null_usd(self):
+        payload = {"data": {"items": [{
+            "computedAmount": 0.0, "currency": "SGD",
+            "timeUsageStarted": "2026-12-05T00:00:00.000Z",
+            "timeUsageEnded": "2026-12-06T00:00:00.000Z"}]}}
+        parsed = oci.parse_usage(payload, "2026-12-06T12:00:00Z")
+        self.assertEqual(parsed["currency"], "SGD")
+        self.assertEqual(parsed["amount"], 0.0)
+        self.assertEqual(parsed["period_start"], "2026-12-05T00:00:00Z")
+        self.assertEqual(parsed["period_end"], "2026-12-06T00:00:00Z")
+        self.assertIsNone(parsed["spend_usd"])
+        self.assertIn("48 hours", parsed["freshness"])
+        usd = oci.parse_usage({"data": {"items": [{
+            "computedAmount": 1.5, "currency": "USD",
+            "timeUsageStarted": "2026-12-05T00:00:00Z",
+            "timeUsageEnded": "2026-12-06T00:00:00Z"}]}}, "2026-12-06T12:00:00Z")
+        self.assertEqual(usd["spend_usd"], 1.5)
+        denied = oci.query(lambda: subprocess.CompletedProcess([], 404, "", "NotAuthorizedOrNotFound"))
+        self.assertEqual(denied["reason"], "unknown: not authorized")
+        self.assertIsNone(denied["spend_usd"])
+
+    def test_dashboard_snapshot_is_private_and_marks_stale_heartbeats(self):
+        root = Path(self.tmp.name) / "commandos"
+        (root / "runtime").mkdir(parents=True)
+        (root / "runtime" / "installed-commit").write_text("ab" * 20 + "\n", encoding="utf-8")
+        database = root / "state" / "worker.sqlite3"
+        database.parent.mkdir(parents=True)
+        now = 2_000_000_000
+        with sqlite3.connect(database) as db:
+            ledger.initialize(db)
+            db.execute(
+                """INSERT INTO private_tasks
+                   (task_id, tenant, employee, operation, idempotency_key, input_sha256, deadline,
+                    max_attempts, status, attempts, available_at)
+                   VALUES ('taskheartbeat', 'nexus', 'nexus-timer', 'nexus.heartbeat', 'beat', ?, 9000, 1,
+                           'completed', 1, 1000)""",
+                ("a" * 64,))
+            db.execute(
+                """INSERT INTO private_tasks
+                   (task_id, tenant, employee, operation, idempotency_key, input_sha256, deadline,
+                    max_attempts, status, attempts, available_at)
+                   VALUES ('taskadapter', 'nexus', 'nexus-adapter', 'adapter_cloudflare', 'cf', ?, 9000, 1,
+                           'failed', 1, 1000)""",
+                ("b" * 64,))
+            db.execute(
+                """INSERT INTO execution_records
+                   (exec_id, tenant, task_id, operation, attempt, status, started_at, ended_at, error_type, error_detail)
+                   VALUES ('11111111111111111111111111111111', 'nexus', 'taskheartbeat', 'nexus.heartbeat', 1, 'succeeded', ?, ?, NULL, NULL)""",
+                (now - 20, now - 10))
+            db.execute(
+                """INSERT INTO execution_records
+                   (exec_id, tenant, task_id, operation, attempt, status, started_at, ended_at, error_type, error_detail)
+                   VALUES ('22222222222222222222222222222222', 'nexus', 'taskadapter', 'adapter_cloudflare', 1, 'failed', ?, ?, 'Blocked',
+                           'cloudflare token file is missing')""",
+                (now - 20, now - 10))
+            db.commit()
+        usage = {"status": "ok", "currency": "SGD", "period_start": "2026-12-05T00:00:00Z",
+                 "period_end": "2026-12-06T00:00:00Z", "amount": 0.0, "spend_usd": None,
+                 "freshness": "OCI billing can lag up to 48 hours", "reason": None}
+        fresh = dashboard_snapshot.write_snapshot(
+            root, now=now, usage=usage, timer_runner=lambda unit: "active")
+        path = root / "state" / "dashboard-snapshot.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(fresh["stale"])
+        body = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(body["installed_commit"], "ab" * 20)
+        self.assertEqual(body["timers"]["commandos-heartbeat.timer"], "active")
+        self.assertEqual(body["oci_usage"]["currency"], "SGD")
+        self.assertIsNone(body["oci_usage"]["spend_usd"])
+        self.assertEqual(body["adapters"][0]["blocked_reason"], "cloudflare token file is missing")
+        self.assertNotIn("TOP-SECRET", path.read_text(encoding="utf-8"))
+        stale = dashboard_snapshot.write_snapshot(
+            root, now=now + 1000, usage=usage, timer_runner=lambda unit: "active")
+        self.assertTrue(stale["stale"])
+        self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["heartbeat"]["stale"])
 
 
 if __name__ == "__main__":

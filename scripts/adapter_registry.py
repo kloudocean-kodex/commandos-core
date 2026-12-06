@@ -9,4 +9,5 @@ ADAPTERS = (
     "adapter_drive",
     "adapter_inventory",
     "adapter_oci_usage",
+    "adapter_dashboard",
 )

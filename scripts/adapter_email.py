@@ -1,4 +1,6 @@
 """Provider-neutral mail adapter. Send is dry-run unless mode is live and the recipient is allow-listed."""
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 import imaplib
 import re
 import smtplib
@@ -39,13 +41,35 @@ def allow_list():
         return "DENIED"
     if not found:
         return None
-    rows = [line.strip() for line in found.splitlines() if line.strip()]
-    if len(rows) != 1 or not ADDRESS.fullmatch(rows[0]):
+    if any(ch in found for ch in "\r\n,;") or not ADDRESS.fullmatch(found):
         return "DENIED"
-    return rows[0]
+    return found.casefold()
 
 
-def prepare_send(provider, recipient, mode, sender=None):
+def normalize_recipient(value):
+    """One address only. None, lists, extra addresses, and header injection do not match."""
+    if value is None or isinstance(value, (list, tuple, set, dict)):
+        return None
+    if not isinstance(value, str) or any(ch in value for ch in "\r\n\x00,;"):
+        return None
+    if any(ch.isspace() and ch != " " for ch in value):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned) or not ADDRESS.fullmatch(cleaned):
+        return None
+    return cleaned.casefold()
+
+
+def normalize_subject(value):
+    if not isinstance(value, str) or any(ch in value for ch in "\r\n\x00"):
+        return None
+    cleaned = " ".join(value.split())
+    if not cleaned or len(cleaned) > 200:
+        return None
+    return cleaned
+
+
+def prepare_send(provider, recipient, mode, sender=None, subject="CommandOS phase 1B"):
     if provider not in PROVIDERS:
         return {"status": "rejected", "reason": "unknown mail provider"}
     allowed = allow_list()
@@ -53,41 +77,56 @@ def prepare_send(provider, recipient, mode, sender=None):
         return blocked("email allow-list permissions or format")
     if not allowed:
         return blocked("email allow-list file is missing")
-    if recipient is None:
-        recipient = allowed
-    if recipient != allowed:
+    target = normalize_recipient(recipient)
+    if target is None or target != allowed:
         return {"status": "rejected", "reason": "recipient is not allow-listed", "sent": False}
+    if normalize_subject(subject) is None:
+        return {"status": "rejected", "reason": "subject is not allowed", "sent": False}
     host, port = PROVIDERS[provider]["smtp"]
-    result = {"status": "dry-run", "provider": provider, "to": recipient, "smtp": host, "port": port, "sent": False}
+    result = {"status": "dry-run", "provider": provider, "to": target, "smtp": host, "port": port, "sent": False}
     if mode != "live":
         return result
     password = credential(f"email-{provider}-app-password", f"EMAIL_{provider.upper()}_APP_PASSWORD")
     identity = sender or credential(f"email-{provider}-username", f"EMAIL_{provider.upper()}_USERNAME")
     if password == "DENIED" or identity == "DENIED":
         return blocked("email credential file permissions")
-    if not password or not identity:
+    if not password or not identity or normalize_recipient(identity) is None:
         return blocked("email app password file is missing")
     return {**result, "status": "ready", "identity_present": True}
 
 
-def send_live(provider, recipient, subject, smtp_factory=None):
-    planned = prepare_send(provider, recipient, "live")
+def build_message(sender, recipient, subject):
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = recipient
+    message["Subject"] = subject
+    message["Date"] = formatdate(usegmt=True)
+    domain = sender.split("@", 1)[1]
+    message["Message-ID"] = make_msgid(domain=domain)
+    message.set_content("CommandOS phase 1B mail check.")
+    return message
+
+
+def send_live(provider, recipient, subject="CommandOS phase 1B", smtp_factory=None):
+    planned = prepare_send(provider, recipient, "live", subject=subject)
     if planned.get("status") != "ready":
         return planned
     identity = credential(f"email-{provider}-username", f"EMAIL_{provider.upper()}_USERNAME")
     password = credential(f"email-{provider}-app-password", f"EMAIL_{provider.upper()}_APP_PASSWORD")
+    target = planned["to"]
     host, port = PROVIDERS[provider]["smtp"]
+    message = build_message(identity, target, normalize_subject(subject))
     try:
         client = (smtp_factory or smtplib.SMTP)(host, port, timeout=20)
         try:
             client.starttls()
             client.login(identity, password)
-            client.sendmail(identity, [recipient], f"Subject: {subject}\r\n\r\nCommandOS phase 1B dry path was not used.\r\n")
+            client.send_message(message)
         finally:
             client.quit()
     except (OSError, smtplib.SMTPException):
         return {"status": "failed", "reason": "smtp send failed", "sent": False}
-    return {"status": "ok", "provider": provider, "to": recipient, "sent": True}
+    return {"status": "ok", "provider": provider, "to": target, "sent": True}
 
 
 def parse_headers(raw):
