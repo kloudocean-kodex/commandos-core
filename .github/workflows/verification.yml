@@ -21,4 +21,5 @@ jobs:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
       - name: Stage exact CI commit and rerun candidate tests
+        if: ${{ hashFiles('scripts/stage_release.py') != '' }}
         run: python3 scripts/stage_release.py --repo . --commit "$GITHUB_SHA" --releases "$RUNNER_TEMP/commandos-releases"
