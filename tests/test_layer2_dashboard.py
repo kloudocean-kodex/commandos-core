@@ -6,7 +6,7 @@ import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from layer2_dashboard import CSS, JS, csp, render_hq, safe_url, validate
+from layer2_dashboard import CSS, JS, RUNTIME_FIELDS, RUNTIME_JS, RUNTIME_ROUTE, csp, render_hq, safe_url, validate
 
 
 def example():
@@ -79,6 +79,21 @@ class DashboardRenderingTests(unittest.TestCase):
         self.assertIn("connect-src 'none'", policy)
         self.assertIn("frame-ancestors 'none'", policy)
         self.assertNotIn("unsafe-inline", policy)
+
+    def test_remote_runtime_panel_requires_the_fixed_same_origin_endpoint(self):
+        runtime = {key: None for key, _ in RUNTIME_FIELDS}
+        runtime.update(state="Fresh", queue=0)
+        view = render_hq(example(), initial="layer1", runtime_snapshot=runtime,
+                         runtime_endpoint="/" + RUNTIME_ROUTE)
+        self.assertIn('data-runtime-snapshot="/' + RUNTIME_ROUTE + '"', view)
+        self.assertIn("Private Layer 1 runtime snapshot", view)
+        self.assertIn("setInterval(refresh, 60000)", RUNTIME_JS)
+        self.assertIn("connect-src 'self'", csp(refresh_runtime=True))
+        self.assertNotIn("Owner-local Layer 1 snapshot", view)
+        with self.assertRaises(ValueError):
+            render_hq(example(), runtime_snapshot=runtime, runtime_endpoint="https://elsewhere.test/data")
+        with self.assertRaises(ValueError):
+            render_hq(example(), runtime_endpoint="/" + RUNTIME_ROUTE)
 
 
 if __name__ == "__main__":

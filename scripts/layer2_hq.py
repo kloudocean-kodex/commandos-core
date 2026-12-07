@@ -211,6 +211,8 @@ def create_server(hq, *, load_model, renderer=None, policy=None, port=0, evidenc
                                          "Local layer evidence is unavailable.")
             return self.send_private(HTTPStatus.OK, page, "text/html; charset=utf-8", layer_policy)
 
+        do_HEAD = do_GET
+
         def send_snapshot(self):
             if (not self.authorized()
                     or self.headers.get_all("Origin", []) not in ([], [self.server.origin])

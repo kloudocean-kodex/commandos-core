@@ -10,13 +10,14 @@ from pathlib import Path
 import re
 from threading import Lock
 import time
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from layer2_dashboard import L1, csp, render_hq
+from layer2_dashboard import L1, RUNTIME_FIELDS, RUNTIME_ROUTE, csp, render_hq
 from layer2_hq import _local_path, _runtime_snapshot
 from private_task_broker import unique_fields
 
@@ -149,43 +150,38 @@ class AccessTokens:
             return False
 
 
-def origin_projection(evidence_path, snapshot_path):
+def origin_projection(evidence_path):
     with _local_path(evidence_path).open("rb") as source:
         model = read_object(source, EVIDENCE_LIMIT)
     layer = model["layer1"]
     layer["links"] = [entry for entry in layer["links"] if entry[1] != L1]
     layer["access"] = [["Current session", "Cloudflare Access", "Owner identity and audience checked at the origin."]]
-    runtime = _runtime_snapshot(snapshot_path)
-    layer["cards"].append(["Nexus snapshot", runtime["state"], runtime["as_of"] or "Timestamp unavailable"])
-    layer["readiness"][:0] = [
-        ["Installed revision (current)", runtime["state"], runtime["revision"] or "Unknown"],
-        ["Queue depth (current)", runtime["state"], "Unknown" if runtime["queue"] is None else str(runtime["queue"])],
-        ["Heartbeat (current)", runtime["heartbeat_state"] or "Unknown", runtime["heartbeat"] or "Unknown"],
-    ]
     return model
 
 
-def serve_origin(host, tokens, load_model, port=0):
+def serve_origin(host, tokens, load_model, port=0, load_runtime=None):
     label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     if not isinstance(host, str) or not re.fullmatch(fr"{label}(?:\.{label})+", host):
         raise ValueError("Expected an exact HTTPS hostname")
+    if load_runtime is not None and not callable(load_runtime):
+        raise ValueError("Expected a trusted runtime snapshot loader")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
-        def send_document(self, status, body, media="text/plain; charset=utf-8"):
+        def send_document(self, status, body, media="text/plain; charset=utf-8", policy=None):
             content = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", media)
             self.send_header("Content-Length", str(len(content)))
+            self.send_header("Content-Security-Policy", policy or csp())
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(content)
 
         def end_headers(self):
             self.send_header("Cache-Control", "private, no-store, max-age=0")
-            self.send_header("Content-Security-Policy", csp())
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -196,14 +192,42 @@ def serve_origin(host, tokens, load_model, port=0):
             if (self.headers.get_all("Host", []) != [host]
                     or len(assertions) != 1 or not tokens.permits(assertions[0])):
                 return self.send_document(HTTPStatus.FORBIDDEN, "Access denied.")
-            initial = VIEWS.get(self.path)
-            if initial is None or self.requestline.split()[1] != self.path:
+            parsed = urlsplit(self.path)
+            route = self.path.partition("?")[0]
+            snapshot_path = "/" + RUNTIME_ROUTE
+            snapshot_request = load_runtime is not None and parsed.path == snapshot_path
+            initial = VIEWS.get(parsed.path)
+            if (parsed.scheme or parsed.netloc or parsed.fragment or parsed.path != route
+                    or (initial is None and not snapshot_request)
+                    or self.requestline.split()[1] != self.path):
                 return self.send_document(HTTPStatus.NOT_FOUND, "Address not found.")
+            if snapshot_request:
+                origin = self.headers.get_all("Origin", [])
+                fetch_site = self.headers.get_all("Sec-Fetch-Site", [])
+                if (origin not in ([], [f"https://{host}"])
+                        or fetch_site not in ([], ["none"], ["same-origin"])):
+                    return self.send_document(HTTPStatus.FORBIDDEN, "Access denied.")
+                try:
+                    snapshot = load_runtime()
+                    projection = {key: snapshot[key] for key, _ in RUNTIME_FIELDS}
+                    payload = json.dumps(projection, allow_nan=False)
+                except (OSError, KeyError, TypeError, ValueError, RecursionError):
+                    return self.send_document(HTTPStatus.SERVICE_UNAVAILABLE, "Snapshot unavailable.")
+                return self.send_document(
+                    HTTPStatus.OK, payload, "application/json; charset=utf-8",
+                    "default-src 'none'; frame-ancestors 'none'",
+                )
             try:
-                body = render_hq(load_model(), initial=initial)
+                options = {"initial": initial}
+                if load_runtime is not None:
+                    options.update(runtime_snapshot=load_runtime(), runtime_endpoint="/" + RUNTIME_ROUTE)
+                body = render_hq(load_model(), **options)
             except (OSError, KeyError, TypeError, ValueError, RecursionError):
                 return self.send_document(HTTPStatus.SERVICE_UNAVAILABLE, "Evidence unavailable.")
-            return self.send_document(HTTPStatus.OK, body, "text/html; charset=utf-8")
+            return self.send_document(
+                HTTPStatus.OK, body, "text/html; charset=utf-8",
+                csp(refresh_runtime=load_runtime is not None),
+            )
 
         do_HEAD = do_GET
 
@@ -226,8 +250,11 @@ def main():
     try:
         tokens = AccessTokens(team=cfg["team"], audience=cfg["audience"], owner_email=cfg["owner_email"])
         evidence, snapshot = _local_path(cfg["evidence"]), _local_path(cfg["snapshot"])
-        render_hq(origin_projection(evidence, snapshot))
-        with serve_origin(cfg["host"], tokens, lambda: origin_projection(evidence, snapshot), cfg["port"]) as server:
+        load_runtime = lambda: _runtime_snapshot(snapshot)
+        render_hq(origin_projection(evidence), runtime_snapshot=load_runtime(),
+                  runtime_endpoint="/" + RUNTIME_ROUTE)
+        with serve_origin(cfg["host"], tokens, lambda: origin_projection(evidence), cfg["port"],
+                          load_runtime=load_runtime) as server:
             server.serve_forever()
     except (OSError, ValueError, TypeError, KeyError):
         parser.exit(2, "Unable to start the configured HQ origin.\n")

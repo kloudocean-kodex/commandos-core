@@ -239,7 +239,7 @@ def overview(model, owner_home):
                    owner_action)
 
 
-def layer_one(model, runtime_snapshot, owner_home):
+def layer_one(model, runtime_snapshot, owner_home, runtime_endpoint=None):
     first = model["layer1"]
     actions = links(first["links"])
     statuses = [
@@ -250,17 +250,24 @@ def layer_one(model, runtime_snapshot, owner_home):
     ]
     runtime = ""
     if runtime_snapshot is not None:
-        endpoint = html(owner_home + RUNTIME_ROUTE)
+        endpoint = html(runtime_endpoint or owner_home + RUNTIME_ROUTE)
         rows = []
         for key, label in RUNTIME_FIELDS:
             value = runtime_snapshot[key]
             display = number(None) if value is None else html(value)
             rows.append(f'<tr><td>{html(label)}</td><td data-runtime-field="{key}">{display}</td></tr>')
-        runtime = block("Owner-local Layer 1 snapshot",
+        title = "Private Layer 1 runtime snapshot" if runtime_endpoint is not None else "Owner-local Layer 1 snapshot"
+        description = (
+            "The authenticated page rereads its allowlisted snapshot each minute while Layer 1 is visible. "
+            "Values become stale after 15 minutes."
+            if runtime_endpoint is not None else
+            "This private page rereads the selected local snapshot each minute while Layer 1 is visible. "
+            "The snapshot freshness limit is 15 minutes."
+        )
+        runtime = block(title,
                         f'<div data-runtime-snapshot="{endpoint}">'
                         + table(("Field", "Value"), rows) + "</div>",
-                        "This private page rereads the selected local snapshot each minute while Layer 1 is visible. "
-                        "The snapshot freshness limit is 15 minutes.")
+                        description)
     return section("layer1", "Layer 1 · Infrastructure & control", first["description"],
                    tiles(first["cards"])
                    + runtime
@@ -324,11 +331,15 @@ def layer_two(model):
                    + block("60-control register", controls_table(model)))
 
 
-def render_hq(model, *, initial="layer2", owner_home=None, runtime_snapshot=None):
+def render_hq(model, *, initial="layer2", owner_home=None, runtime_snapshot=None, runtime_endpoint=None):
     validate(model)
     if initial not in PAGES or (owner_home is not None and not OWNER_PATH.fullmatch(owner_home)):
         raise ValueError("Invalid dashboard route")
-    refresh_runtime = owner_home is not None and runtime_snapshot is not None
+    if runtime_endpoint is not None and (owner_home is not None or runtime_endpoint != "/" + RUNTIME_ROUTE):
+        raise ValueError("Invalid runtime snapshot endpoint")
+    if runtime_endpoint is not None and runtime_snapshot is None:
+        raise ValueError("A runtime snapshot is required for its endpoint")
+    refresh_runtime = runtime_snapshot is not None and (owner_home is not None or runtime_endpoint is not None)
     scripts = f"<script>{JS}</script>"
     if refresh_runtime:
         scripts += f"<script>{RUNTIME_JS}</script>"
@@ -345,7 +356,8 @@ def render_hq(model, *, initial="layer2", owner_home=None, runtime_snapshot=None
         '<main class="frame report"><p class="notice"><strong>Evidence preview</strong> · '
         f'{html(model["evidence_date"])} · saved operating evidence, exact CI and scoped synthetic results</p>'
         + overview(model, owner_home)
-        + layer_one(model, runtime_snapshot if refresh_runtime else None, owner_home) + layer_two(model)
+        + layer_one(model, runtime_snapshot if refresh_runtime else None, owner_home, runtime_endpoint)
+        + layer_two(model)
         + '<footer class="foot">Read-only evidence. Source and test denominators stay separate.</footer></main>'
         f'{scripts}</body></html>\n'
     )

@@ -6,7 +6,6 @@ from html import escape
 from http.client import HTTPConnection
 from io import StringIO
 import json
-import os
 from pathlib import Path
 from queue import Queue
 import subprocess
@@ -21,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from layer2_hq import _SNAPSHOT_LIMIT, _checked_policy, _runtime_snapshot, create_server, load_hq, main
 
 
-SOURCE = os.environ.get("COMMANDOS_HQ_SOURCE")
+SOURCE = str(Path(__file__).resolve().parent / "fixtures" / "native_hq")
 STYLE = "main{color:green}"
 SCRIPT = "document.body.dataset.hq='ready';"
 
@@ -141,8 +140,7 @@ class LayerPolicyTests(unittest.TestCase):
         self.assertEqual(_checked_policy(policy()), policy())
 
 
-@unittest.skipUnless(SOURCE, "Set COMMANDOS_HQ_SOURCE to the existing native HQ source directory")
-class NativeHQViewsTests(unittest.TestCase):
+class SyntheticHQViewsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.hq = load_hq(SOURCE)
