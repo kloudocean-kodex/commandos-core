@@ -47,7 +47,7 @@ def _reason(payload):
 
 
 def record(db, output_dir, adapter, params, now, *, key=None, run_id="default",
-           max_attempts=3, deadline=None, invoke=None, clock=None):
+           max_attempts=3, deadline=None, invoke=None, clock=None, execution_provider=None):
     """Run a new or due attempt while retaining the original task binding."""
     if adapter not in dispatch.default_names():
         raise ValueError("adapter is not registered")
@@ -85,7 +85,7 @@ def record(db, output_dir, adapter, params, now, *, key=None, run_id="default",
         return result
     if heartbeat._digest(lease.operation, lease.idempotency_key, clean) != lease.input_sha256:
         raise ledger.TaskConflict("Stored input binding differs")
-    exec_id = ledger.open_execution(db, lease, now)
+    exec_id = ledger.open_execution(db, lease, now, execution_provider=execution_provider)
     try:
         if invoke is None:
             loaded = dispatch.load(Path(dispatch.__file__).resolve().parent, (adapter,))

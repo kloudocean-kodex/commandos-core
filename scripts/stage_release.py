@@ -19,7 +19,7 @@ RUNTIME = ("nexus_worker.py", "oci_discovery.py", "capability_catalog.py",
            "adapter_credentials.py", "adapter_cloudflare.py", "adapter_email.py",
            "adapter_ai.py", "adapter_web.py", "adapter_drive.py", "adapter_inventory.py",
            "adapter_oci_usage.py", "adapter_dashboard.py", "adapter_live.py",
-           "dashboard_snapshot.py", "nexus_heartbeat.py")
+           "dashboard_snapshot.py", "nexus_heartbeat.py", "scheduled_report_delivery.py")
 HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
 FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "scripts/stage_release.py", "scripts/activate_release.py",
@@ -34,6 +34,7 @@ FILES = tuple("scripts/" + name for name in RUNTIME) + (
          "tests/test_execution_router.py", "tests/test_integration_demo.py",
          "tests/test_activate_release.py", "tests/test_phase1b.py",
          "tests/test_phase1b_provider_regressions.py", "tests/test_phase1b_reporting.py",
+         "tests/test_scheduled_report_delivery.py", "tests/test_scheduled_delivery_runner.py",
          "tests/test_nexus_worker.py")
 
 

@@ -11,6 +11,7 @@ import signal
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +31,7 @@ PROBE_WORKER_LIMIT = 3
 INTERVAL = 300
 MAX_REPORTING_SECONDS = 25
 REPORTING_DEADLINE_SECONDS = 105
+DELIVERY_BUDGET_SECONDS = 55
 FORBIDDEN = {"token", "password", "secret", "authorization", "api_key", "credential", "private_key"}
 
 
@@ -290,7 +292,36 @@ def systemd_provider(role):
     return f"nexus-default-{role}"
 
 
-def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
+def natural_timer_trigger(db, heartbeat, provider):
+    """Corroborate the running service invocation with this timer's real trigger."""
+    prefix = "nexus-timer-heartbeat."
+    if (heartbeat.get("status") != "succeeded" or heartbeat.get("duplicate")
+            or not provider.startswith(prefix) or not ledger.EXEC_ID.fullmatch(provider[len(prefix):])):
+        return None
+    try:
+        done = ledger.get_execution(db, tenant=NEXUS_TENANT, exec_id=heartbeat["exec_id"])
+        identifier = subprocess.check_output(
+            ["systemctl", "--user", "show", "commandos-heartbeat.service", "--property=InvocationID", "--value"],
+            text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
+        trigger = subprocess.check_output(
+            ["busctl", "--user", "get-property", "org.freedesktop.systemd1",
+             "/org/freedesktop/systemd1/unit/commandos_2dheartbeat_2etimer",
+             "org.freedesktop.systemd1.Timer", "LastTriggerUSec"],
+            text=True, timeout=2, stderr=subprocess.DEVNULL).split()
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        return None
+    if (done is None or identifier != provider[len(prefix):] or len(trigger) != 2
+            or trigger[0] != "t" or not trigger[1].isascii() or not trigger[1].isdecimal()
+            or len(trigger[1]) > 18):
+        return None
+    usec = int(trigger[1])
+    event = usec // 1000000
+    if not 0 <= event <= done["started_at"] or slot_start(event) != slot_start(done["started_at"]):
+        return None
+    return usec
+
+
+def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None, execution_provider=None):
     """Refresh owner reports independently of heartbeat and probe outcomes."""
     from adapter_inventory import refresh_inventory
     from dashboard_snapshot import _timers, write_daily_report, write_snapshot
@@ -314,7 +345,7 @@ def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
     except (OSError, ValueError, sqlite3.Error):
         report_status = "unavailable"
     try:
-        analysis = (record_daily_analysis(db, root, output, clock=clock)
+        analysis = (record_daily_analysis(db, root, output, clock=clock, execution_provider=execution_provider)
                     if report_status in ("recorded", "already-recorded") else {"status": "deferred"})
     except (OSError, ValueError, sqlite3.Error):
         analysis = {"status": "unavailable"}
@@ -322,7 +353,7 @@ def refresh_reporting(db, root, output, *, clock=utc_now, timer_runner=None):
             "daily_analysis": analysis}
 
 
-def record_daily_analysis(db, root, output, *, clock):
+def record_daily_analysis(db, root, output, *, clock, execution_provider=None):
     from adapter_ai import PersistentQuota, local_inference
     from adapter_live import record
     from dashboard_snapshot import daily_evidence
@@ -358,7 +389,7 @@ def record_daily_analysis(db, root, output, *, clock):
 
     key = f"l1-report:{report['report_date_ist']}:{report['installed_commit']}"
     return record(db, output, "adapter_ai", {"mode": "daily-report"}, now,
-                  key=key, max_attempts=1, invoke=analyze, clock=clock)
+                  key=key, max_attempts=1, invoke=analyze, clock=clock, execution_provider=execution_provider)
 
 
 class ReportingTimeout(BaseException):
@@ -369,20 +400,50 @@ def _reporting_timeout(signum, frame):
     raise ReportingTimeout
 
 
-def bounded_reporting(db, root, output, *, elapsed):
-    # The oneshot has a 120-second timeout. Leave 15 seconds for cleanup and shutdown.
-    budget = min(MAX_REPORTING_SECONDS, REPORTING_DEADLINE_SECONDS - elapsed)
+def _run_with_alarm(action, budget):
     if budget <= 0 or signal.getitimer(signal.ITIMER_REAL)[0]:
         return {"status": "deferred"}
     previous_handler = signal.signal(signal.SIGALRM, _reporting_timeout)
     try:
         signal.setitimer(signal.ITIMER_REAL, budget)
-        return refresh_reporting(db, root, output)
+        return action()
     except ReportingTimeout:
         return {"status": "timed-out"}
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
+
+
+def bounded_reporting(db, root, output, *, elapsed, execution_provider=None):
+    # The oneshot has a 120-second timeout. Leave 15 seconds for cleanup and shutdown.
+    budget = min(MAX_REPORTING_SECONDS, REPORTING_DEADLINE_SECONDS - elapsed)
+    return _run_with_alarm(
+        lambda: refresh_reporting(db, root, output, clock=utc_now, execution_provider=execution_provider), budget)
+
+
+def bounded_delivery(db, root, output, heartbeat, reporting, *, elapsed, execution_provider, timer_trigger_usec):
+    from scheduled_report_delivery import load_delivery_config, send_scheduled_report
+
+    try:
+        config = load_delivery_config(root)
+        if config is None:
+            return {"state": "disabled"}
+        if timer_trigger_usec is None:
+            return {"state": "awaiting-natural-heartbeat"}
+        daily = reporting.get("daily_analysis", {})
+        if daily.get("status") != "succeeded":
+            return {"state": "awaiting-daily-analysis"}
+        # Zoho can need four sequential requests. Do not start near the unit deadline.
+        if REPORTING_DEADLINE_SECONDS - elapsed < DELIVERY_BUDGET_SECONDS:
+            return {"state": "deferred-for-time-budget"}
+        return _run_with_alarm(
+            lambda: send_scheduled_report(db, output, config, heartbeat_id=heartbeat["exec_id"],
+                                          report_id=daily["exec_id"], execution_provider=execution_provider,
+                                          timer_trigger_usec=timer_trigger_usec, clock=utc_now),
+            DELIVERY_BUDGET_SECONDS,
+        )
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return {"state": "delivery-unavailable"}
 
 
 def main(argv=None):
@@ -419,9 +480,17 @@ def main(argv=None):
                 elif owner_probe:
                     result = work_probe(db, now=utc_now(), output_dir=output)
                 else:
-                    result = run_heartbeat(db, utc_now(), output, root, execution_provider=systemd_provider("heartbeat"))
+                    provider = systemd_provider("heartbeat")
+                    result = run_heartbeat(db, utc_now(), output, root, execution_provider=provider, clock=utc_now)
                     result["probe_counts"] = drain_probes(database, state, output, systemd_provider("probe"))
-                    result["reporting"] = bounded_reporting(db, root, output, elapsed=time.monotonic() - started)
+                    from scheduled_report_delivery import CONFIG_FILENAME
+                    trigger = (natural_timer_trigger(db, result, provider)
+                               if (root / "config" / CONFIG_FILENAME).is_file() else None)
+                    result["reporting"] = bounded_reporting(db, root, output, elapsed=time.monotonic() - started,
+                                                           execution_provider=provider if trigger is not None else None)
+                    result["reporting"]["scheduled_delivery"] = bounded_delivery(
+                        db, root, output, result, result["reporting"],
+                        elapsed=time.monotonic() - started, execution_provider=provider, timer_trigger_usec=trigger)
     summary = {key: result[key] for key in ("status", "task_id", "exec_id", "attempt", "error_type", "probe_counts", "reporting")
                if key in result}
     print(json.dumps(summary, sort_keys=True))

@@ -15,6 +15,7 @@ python3 -m py_compile "$repo/scripts/nexus_worker.py" "$repo/scripts/oci_discove
   "$repo/scripts/adapter_drive.py" "$repo/scripts/adapter_inventory.py" \
   "$repo/scripts/adapter_oci_usage.py" "$repo/scripts/adapter_dashboard.py" \
   "$repo/scripts/adapter_live.py" "$repo/scripts/dashboard_snapshot.py" \
+  "$repo/scripts/scheduled_report_delivery.py" \
   "$repo/scripts/deploy_verify_rollback.py"
 python3 -m unittest discover -s "$repo/tests" -v
 install -d -m 700 "$root/runtime" "$root/state" "$HOME/.config/systemd/user"
@@ -31,7 +32,7 @@ install -m 700 "$repo/scripts/adapter_dispatch.py" "$root/runtime/adapter_dispat
 install -m 700 "$repo/scripts/adapter_registry.py" "$root/runtime/adapter_registry.py"
 install -m 700 "$repo/scripts/adapter_resource_probe.py" "$root/runtime/adapter_resource_probe.py"
 for name in adapter_credentials adapter_cloudflare adapter_email adapter_ai adapter_web \
-  adapter_drive adapter_inventory adapter_oci_usage adapter_dashboard adapter_live dashboard_snapshot; do
+  adapter_drive adapter_inventory adapter_oci_usage adapter_dashboard adapter_live dashboard_snapshot scheduled_report_delivery; do
   install -m 700 "$repo/scripts/$name.py" "$root/runtime/$name.py"
 done
 git -C "$repo" rev-parse HEAD > "$root/runtime/installed-commit"
