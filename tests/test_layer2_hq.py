@@ -78,7 +78,7 @@ class LocalRuntimeSnapshotTests(unittest.TestCase):
         return _runtime_snapshot(self.snapshot, now=self.now)
 
     def test_only_current_allowlisted_fields_are_projected_and_offline_remains_separate(self):
-        from layer2_dashboard import render_hq
+        from layer2_dashboard import RUNTIME_JS, RUNTIME_ROUTE, csp, render_hq
 
         self.write(runtime_data(self.now))
         runtime = self.runtime()
@@ -88,10 +88,16 @@ class LocalRuntimeSnapshotTests(unittest.TestCase):
                                    "heartbeat_state": "Fresh", "inventory": "Verified at snapshot"})
         page = render_hq(dashboard_model(), owner_home="/owner-TestABC/", runtime_snapshot=runtime)
         self.assertIn("Owner-local Layer 1 snapshot", page)
-        self.assertIn("<td>Queued and leased tasks</td><td>0</td>", page)
+        self.assertIn('<td data-runtime-field="queue">0</td>', page)
+        self.assertIn(f'data-runtime-snapshot="/owner-TestABC/{RUNTIME_ROUTE}"', page)
+        self.assertIn(RUNTIME_JS, page)
+        self.assertIn("connect-src &#x27;self&#x27;", page)
+        self.assertIn(content_hash(RUNTIME_JS), csp(refresh_runtime=True))
         self.assertNotIn("private-field", page)
-        self.assertNotIn("Owner-local Layer 1 snapshot",
-                         render_hq(dashboard_model(), runtime_snapshot=runtime))
+        offline = render_hq(dashboard_model(), runtime_snapshot=runtime)
+        for private_content in ("Owner-local Layer 1 snapshot", RUNTIME_ROUTE, RUNTIME_JS):
+            self.assertNotIn(private_content, offline)
+        self.assertIn("connect-src &#x27;none&#x27;", offline)
 
     def test_stale_and_future_snapshots_do_not_supply_current_fields(self):
         self.write(runtime_data(self.now - timedelta(minutes=16)))
@@ -240,7 +246,7 @@ class NativeHQViewsTests(unittest.TestCase):
         base = self.server.layers_path
         for route in ("/layers/", base[:-1], base + "?view=layer1", "/" + base,
                       base + "layer1", base + "layer1//", base + "%6cayer1/",
-                      base + "../", base + "unlisted/"):
+                      base + "../", base + "unlisted/", base + "snapshot.json"):
             with self.subTest(route=route):
                 self.assertEqual(self.request("GET", route, auth)[0], 404)
         self.assertEqual(self.request("POST", base, auth, b"{}")[0], 405)
@@ -306,7 +312,7 @@ class NativeHQViewsTests(unittest.TestCase):
         self.assertFalse(launch.fragment in console_out.getvalue() + console_err.getvalue())
 
     def test_headless_cli_bootstraps_real_renderer_with_local_json(self):
-        from layer2_dashboard import csp
+        from layer2_dashboard import RUNTIME_FIELDS, RUNTIME_ROUTE, csp
 
         evidence = self.root / "fixture.json"
         evidence.write_text(json.dumps(dashboard_model()), encoding="utf-8")
@@ -347,28 +353,72 @@ class NativeHQViewsTests(unittest.TestCase):
             }, launch.fragment.encode("ascii"))
             self.assertEqual(status, 204)
             auth = {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
-            path = headers["Location"] + "layers/layer1/"
+            owner = headers["Location"]
+            path = owner + "layers/layer1/"
+            snapshot_path = owner + RUNTIME_ROUTE
             status, _, public = request("GET", path)
             self.assertEqual(status, 303)
             self.assertNotIn("Owner-local Layer 1 snapshot", public)
             status, headers, content = request("GET", path, auth)
             self.assertEqual(status, 200)
-            self.assertEqual(headers.get_all("Content-Security-Policy"), [csp()])
+            self.assertEqual(headers.get_all("Content-Security-Policy"), [csp(refresh_runtime=True)])
             self.assertIn('data-initial="layer1"', content)
             self.assertIn("Synthetic CLI evidence", content)
             self.assertIn("60 of 60 controls", content)
-            self.assertIn("<td>Queued and leased tasks</td><td>0</td>", content)
+            self.assertIn('<td data-runtime-field="queue">0</td>', content)
+            self.assertIn(f'data-runtime-snapshot="{snapshot_path}"', content)
             self.assertFalse(launch.fragment in content)
             self.assertFalse(auth["Cookie"].split("=", 1)[1] in content)
+
+            for denied in ({}, {"Cookie": "CommandOSHQ=" + "q" * 43},
+                           {**auth, "Host": "example.invalid"},
+                           {**auth, "Origin": "http://example.invalid"},
+                           {**auth, "Sec-Fetch-Site": "same-site"}):
+                status, headers, body = request("GET", snapshot_path, denied)
+                self.assertEqual(status, 403)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertNotIn("Fresh", body)
+            self.assertEqual(request("GET", snapshot_path + "?revision=anything", auth)[0], 404)
+            self.assertEqual(request("POST", snapshot_path, auth, b"{}")[0], 405)
+
+            same_origin = {**auth, "Sec-Fetch-Site": "same-origin"}
+            status, headers, body = request("GET", snapshot_path, same_origin)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+            self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+            self.assertEqual(headers["Content-Security-Policy"], "default-src 'none'; frame-ancestors 'none'")
+            self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
+            self.assertTrue(all(secret not in body for secret in ("private-field", "private-receipt", "private-name")))
+            snapshot = json.loads(body)
+            self.assertEqual(set(snapshot), {key for key, _ in RUNTIME_FIELDS})
+            self.assertEqual((snapshot["state"], snapshot["queue"]), ("Fresh", 0))
+            status, headers, body = request("HEAD", snapshot_path, same_origin)
+            self.assertEqual((status, body), (200, ""))
+            self.assertEqual(headers["Cache-Control"], "no-store")
+
+            data = runtime_data(datetime.now(timezone.utc))
+            data["queue_depth"] = 7
+            latest.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(json.loads(request("GET", snapshot_path, same_origin)[2])["queue"], 7)
+            latest.write_text(json.dumps(runtime_data(datetime.now(timezone.utc) - timedelta(minutes=16))),
+                              encoding="utf-8")
+            stale = json.loads(request("GET", snapshot_path, same_origin)[2])
+            self.assertEqual(stale["state"], "Stale")
+            self.assertIsNone(stale["queue"])
+            self.assertIsNone(stale["revision"])
 
             model = dashboard_model()
             model["evidence_date"] = "Changed synthetic CLI evidence"
             evidence.write_text(json.dumps(model), encoding="utf-8")
             latest.unlink()
+            missing = json.loads(request("GET", snapshot_path, same_origin)[2])
+            self.assertEqual(missing["state"], "Unavailable")
+            self.assertIsNone(missing["as_of"])
             status, _, content = request("GET", path, auth)
             self.assertEqual(status, 200)
             self.assertIn("Changed synthetic CLI evidence", content)
-            self.assertIn("<td>Snapshot freshness</td><td>Unavailable</td>", content)
+            self.assertIn('<td data-runtime-field="state">Unavailable</td>', content)
         finally:
             if child.poll() is None:
                 child.terminate()

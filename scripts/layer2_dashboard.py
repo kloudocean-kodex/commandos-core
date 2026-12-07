@@ -15,6 +15,17 @@ STATUS = ("Supported in part", "Open", "Blocked", "Recorded")
 PAGES = {"overview": "HQ overview", "layer1": "Layer 1", "layer2": "Layer 2"}
 OWNER_PATH = re.compile(r"/owner-[A-Za-z0-9_-]+/")
 L1 = "http://127.0.0.1:8765/"
+RUNTIME_ROUTE = "layers/snapshot.json"
+RUNTIME_FIELDS = (
+    ("state", "Snapshot freshness"),
+    ("as_of", "Snapshot timestamp (UTC)"),
+    ("revision", "Installed revision"),
+    ("queue", "Queued and leased tasks"),
+    ("timer", "Heartbeat timer"),
+    ("heartbeat_state", "Heartbeat freshness"),
+    ("heartbeat", "Last verified heartbeat (UTC)"),
+    ("inventory", "Adapter inventory"),
+)
 CSS = """
 :root{color-scheme:dark;--bg:#0c121d;--panel:#141f2d;--line:#29394d;--text:#edf4fc;--muted:#adbed0;--teal:#72e2c5;--blue:#9abefd;--amber:#f1ca86;--red:#ffaaa4;--radius:15px}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% 0,#142334 0,transparent 540px),var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}
@@ -72,13 +83,59 @@ JS = """
   filter();
 })();
 """
+RUNTIME_JS = """
+(() => {
+  const layer = document.getElementById('layer1');
+  const panel = layer.querySelector('[data-runtime-snapshot]');
+  const fields = [...panel.querySelectorAll('[data-runtime-field]')];
+  const endpoint = new URL(panel.dataset.runtimeSnapshot, location.origin);
+  let updating = false;
+
+  function show(data) {
+    fields.forEach(cell => {
+      const value = data[cell.dataset.runtimeField];
+      cell.textContent = value == null ? 'Unknown' : String(value);
+      cell.classList.toggle('unknown', value == null);
+    });
+  }
+
+  async function refresh() {
+    if (layer.hidden || document.hidden || updating || endpoint.origin !== location.origin) return;
+    updating = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch(endpoint, {
+        credentials: 'same-origin', mode: 'same-origin', cache: 'no-store',
+        redirect: 'error', signal: controller.signal
+      });
+      if (!response.ok) throw new Error('Local snapshot unavailable');
+      show(await response.json());
+    } catch {
+      show({state: 'Unavailable'});
+    } finally {
+      clearTimeout(timeout);
+      updating = false;
+    }
+  }
+  setInterval(refresh, 60000);
+  addEventListener('hashchange', refresh);
+  document.addEventListener('visibilitychange', refresh);
+})();
+"""
 
 
-def csp():
+def csp(*, refresh_runtime=False):
     def digest(data):
         return base64.b64encode(hashlib.sha256(data.encode()).digest()).decode()
+
+    scripts = f"'sha256-{digest(JS)}'"
+    connect = "'none'"
+    if refresh_runtime:
+        scripts += f" 'sha256-{digest(RUNTIME_JS)}'"
+        connect = "'self'"
     return (f"default-src 'none'; style-src 'sha256-{digest(CSS)}'; "
-            f"script-src 'sha256-{digest(JS)}'; connect-src 'none'; "
+            f"script-src {scripts}; connect-src {connect}; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
@@ -182,7 +239,7 @@ def overview(model, owner_home):
                    owner_action)
 
 
-def layer_one(model, runtime_snapshot):
+def layer_one(model, runtime_snapshot, owner_home):
     first = model["layer1"]
     actions = links(first["links"])
     statuses = [
@@ -193,21 +250,16 @@ def layer_one(model, runtime_snapshot):
     ]
     runtime = ""
     if runtime_snapshot is not None:
-        fields = [
-            ("Snapshot freshness", runtime_snapshot["state"]),
-            ("Snapshot timestamp (UTC)", runtime_snapshot["as_of"]),
-            ("Installed revision", runtime_snapshot["revision"]),
-            ("Queued and leased tasks", runtime_snapshot["queue"]),
-            ("Heartbeat timer", runtime_snapshot["timer"]),
-            ("Heartbeat freshness", runtime_snapshot["heartbeat_state"]),
-            ("Last verified heartbeat (UTC)", runtime_snapshot["heartbeat"]),
-            ("Adapter inventory", runtime_snapshot["inventory"]),
-        ]
+        endpoint = html(owner_home + RUNTIME_ROUTE)
+        rows = []
+        for key, label in RUNTIME_FIELDS:
+            value = runtime_snapshot[key]
+            display = number(None) if value is None else html(value)
+            rows.append(f'<tr><td>{html(label)}</td><td data-runtime-field="{key}">{display}</td></tr>')
         runtime = block("Owner-local Layer 1 snapshot",
-                        table(("Field", "Value"),
-                              [row(html(label), number(None) if value is None else html(value))
-                               for label, value in fields]),
-                        "Read from the selected local dashboard snapshot when this private page loads. "
+                        f'<div data-runtime-snapshot="{endpoint}">'
+                        + table(("Field", "Value"), rows) + "</div>",
+                        "This private page rereads the selected local snapshot each minute while Layer 1 is visible. "
                         "The snapshot freshness limit is 15 minutes.")
     return section("layer1", "Layer 1 · Infrastructure & control", first["description"],
                    tiles(first["cards"])
@@ -276,20 +328,26 @@ def render_hq(model, *, initial="layer2", owner_home=None, runtime_snapshot=None
     validate(model)
     if initial not in PAGES or (owner_home is not None and not OWNER_PATH.fullmatch(owner_home)):
         raise ValueError("Invalid dashboard route")
+    refresh_runtime = owner_home is not None and runtime_snapshot is not None
+    scripts = f"<script>{JS}</script>"
+    if refresh_runtime:
+        scripts += f"<script>{RUNTIME_JS}</script>"
+    meta_policy = csp(refresh_runtime=refresh_runtime).replace("; frame-ancestors 'none'", "")
     navigation = "".join(f'<a href="#{key}" data-tab="{key}">{label}</a>' for key, label in PAGES.items())
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<meta http-equiv="Content-Security-Policy" content="{html(csp().replace("; frame-ancestors \'none\'", ""))}">'
+        f'<meta http-equiv="Content-Security-Policy" content="{html(meta_policy)}">'
         f'<meta name="referrer" content="no-referrer"><title>CommandOS HQ</title><style>{CSS}</style></head>'
         f'<body data-initial="{initial}"><header class="top"><div class="frame toprow">'
         '<a href="#overview" class="brand"><span class="mark" aria-hidden="true">C</span>CommandOS HQ</a>'
         f'<nav class="tabs" aria-label="Dashboard layers">{navigation}</nav></div></header>'
         '<main class="frame report"><p class="notice"><strong>Evidence preview</strong> · '
         f'{html(model["evidence_date"])} · saved operating evidence, exact CI and scoped synthetic results</p>'
-        + overview(model, owner_home) + layer_one(model, runtime_snapshot if owner_home else None) + layer_two(model)
+        + overview(model, owner_home)
+        + layer_one(model, runtime_snapshot if refresh_runtime else None, owner_home) + layer_two(model)
         + '<footer class="foot">Read-only evidence. Source and test denominators stay separate.</footer></main>'
-        f'<script>{JS}</script></body></html>\n'
+        f'{scripts}</body></html>\n'
     )
 
 

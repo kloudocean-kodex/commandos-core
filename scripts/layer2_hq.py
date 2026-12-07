@@ -162,27 +162,31 @@ def create_server(hq, *, load_model, renderer=None, policy=None, port=0, evidenc
                   announce_owner=False, load_runtime=None):
     """Create one native HQ owner session with the optional authenticated layer routes.
 
-    The owner model loader takes no request parameters. The renderer accepts
-    (model, initial=..., owner_home=...) and policy() supplies its trusted CSP.
+    The owner model and runtime projection loaders take no request parameters.
+    The renderer accepts (model, initial=..., owner_home=...) plus runtime_snapshot
+    when configured. A custom policy() supplies the corresponding trusted CSP.
     Nothing listens until the caller runs serve_forever, and no browser is opened.
     """
     if hq.HOST != _LOOPBACK or not callable(load_model):
         raise ValueError("Layer views require native loopback HQ and a trusted model loader")
-    if renderer is None or policy is None:
-        from layer2_dashboard import csp, render_hq
-        if renderer is None:
-            renderer = render_hq
-        if policy is None:
-            policy = csp
-    layer_policy = _checked_policy(policy())
+    if load_runtime is not None and not callable(load_runtime):
+        raise ValueError("Layer refresh requires a trusted runtime projection loader")
+
+    from layer2_dashboard import RUNTIME_FIELDS, RUNTIME_ROUTE, csp, render_hq
+    if renderer is None:
+        renderer = render_hq
+    layer_policy = _checked_policy(csp(refresh_runtime=load_runtime is not None) if policy is None else policy())
 
     class LayerViewsHandler(hq.HQHandler):
         _layer_policy = None
 
         def do_GET(self):
             suffix = self.path.removeprefix(self.server.dashboard_path)
-            initial = _VIEWS.get(suffix) if suffix != self.path else None
-            if initial is None:
+            if suffix == self.path:
+                return super().do_GET()
+            initial = _VIEWS.get(suffix)
+            snapshot_request = load_runtime is not None and suffix == RUNTIME_ROUTE
+            if initial is None and not snapshot_request:
                 return super().do_GET()
             if not self.valid_origin():
                 return
@@ -190,6 +194,8 @@ def create_server(hq, *, load_model, renderer=None, policy=None, port=0, evidenc
             # request target to be the exact approved relative view URL.
             if self.requestline.split()[1] != self.path:
                 return self.send_content(HTTPStatus.NOT_FOUND, "Address not found.")
+            if snapshot_request:
+                return self.send_snapshot()
             if not self.authorized():
                 return self.send_content(HTTPStatus.SEE_OTHER, "Open the owner session.",
                                          extra_headers=(("Location", "/unlock"),))
@@ -203,9 +209,29 @@ def create_server(hq, *, load_model, renderer=None, policy=None, port=0, evidenc
             except Exception:
                 return self.send_content(HTTPStatus.SERVICE_UNAVAILABLE,
                                          "Local layer evidence is unavailable.")
-            self._layer_policy = layer_policy
+            return self.send_private(HTTPStatus.OK, page, "text/html; charset=utf-8", layer_policy)
+
+        def send_snapshot(self):
+            if (not self.authorized()
+                    or self.headers.get_all("Origin", []) not in ([], [self.server.origin])
+                    or self.headers.get_all("Sec-Fetch-Site", []) not in ([], ["none"], ["same-origin"])):
+                return self.send_content(HTTPStatus.FORBIDDEN, "Open the owner session.")
             try:
-                return self.send_content(HTTPStatus.OK, page, "text/html; charset=utf-8")
+                snapshot = load_runtime()
+                projection = {key: snapshot[key] for key, _ in RUNTIME_FIELDS}
+                payload = json.dumps(projection, allow_nan=False)
+            except Exception:
+                return self.send_content(HTTPStatus.SERVICE_UNAVAILABLE, "Local snapshot unavailable.")
+            return self.send_private(
+                HTTPStatus.OK, payload, "application/json; charset=utf-8",
+                "default-src 'none'; frame-ancestors 'none'",
+                (("Cross-Origin-Resource-Policy", "same-origin"),),
+            )
+
+        def send_private(self, status, content, content_type, policy, headers=()):
+            self._layer_policy = policy
+            try:
+                return self.send_content(status, content, content_type, headers)
             finally:
                 self._layer_policy = None
 
@@ -240,7 +266,7 @@ def main(argv=None):
     parser.add_argument("--evidence", type=Path, required=True,
                         help="Prepared local JSON evidence for the layer views")
     parser.add_argument("--layer1-snapshot", type=Path,
-                        help="Optional existing owner-local dashboard-snapshot.json export, refreshed on authenticated page load")
+                        help="Optional owner-local dashboard snapshot, refreshed while authenticated Layer 1 is visible")
     parser.add_argument("--port", type=int, default=0,
                         help="Loopback port. Zero selects an available port")
     parser.add_argument("--print-launch-url", action="store_true",
