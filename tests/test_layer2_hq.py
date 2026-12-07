@@ -1,5 +1,6 @@
 from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import escape
 from http.client import HTTPConnection
@@ -17,7 +18,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from layer2_hq import _checked_policy, create_server, load_hq, main
+from layer2_hq import _SNAPSHOT_LIMIT, _checked_policy, _runtime_snapshot, create_server, load_hq, main
 
 
 SOURCE = os.environ.get("COMMANDOS_HQ_SOURCE")
@@ -52,6 +53,78 @@ def dashboard_model():
             for control in ids
         ],
     }
+
+
+def runtime_data(now):
+    stamp = now.isoformat().replace("+00:00", "Z")
+    return {"as_of": stamp, "installed_commit": "a" * 40, "queue_depth": 0,
+            "timers": {"commandos-heartbeat.timer": "active", "private-name": "active"},
+            "heartbeat": {"last_heartbeat_at": stamp, "stale": False, "receipt": "private-receipt"},
+            "inventory": {"status": "verified", "observed_at": stamp, "stale": False},
+            "secret": "private-field"}
+
+
+class LocalRuntimeSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix="commandos-local-projection-")
+        self.addCleanup(root.cleanup)
+        self.snapshot = Path(root.name) / "snapshot.json"
+        self.now = datetime(2026, 12, 7, 9, 30, tzinfo=timezone.utc)
+
+    def write(self, data):
+        self.snapshot.write_text(json.dumps(data), encoding="utf-8")
+
+    def runtime(self):
+        return _runtime_snapshot(self.snapshot, now=self.now)
+
+    def test_only_current_allowlisted_fields_are_projected_and_offline_remains_separate(self):
+        from layer2_dashboard import render_hq
+
+        self.write(runtime_data(self.now))
+        runtime = self.runtime()
+        stamp = "2026-12-07T09:30:00Z"
+        self.assertEqual(runtime, {"state": "Fresh", "as_of": stamp, "revision": "a" * 40,
+                                   "queue": 0, "timer": "active", "heartbeat": stamp,
+                                   "heartbeat_state": "Fresh", "inventory": "Verified at snapshot"})
+        page = render_hq(dashboard_model(), owner_home="/owner-TestABC/", runtime_snapshot=runtime)
+        self.assertIn("Owner-local Layer 1 snapshot", page)
+        self.assertIn("<td>Queued and leased tasks</td><td>0</td>", page)
+        self.assertNotIn("private-field", page)
+        self.assertNotIn("Owner-local Layer 1 snapshot",
+                         render_hq(dashboard_model(), runtime_snapshot=runtime))
+
+    def test_stale_and_future_snapshots_do_not_supply_current_fields(self):
+        self.write(runtime_data(self.now - timedelta(minutes=16)))
+        runtime = self.runtime()
+        self.assertEqual(runtime["state"], "Stale")
+        self.assertEqual(runtime["as_of"], "2026-12-07T09:14:00Z")
+        self.assertIsNone(runtime["queue"])
+        self.assertIsNone(runtime["revision"])
+        self.assertIsNone(runtime["heartbeat"])
+        self.write(runtime_data(self.now + timedelta(seconds=1)))
+        self.assertEqual(self.runtime()["state"], "Unavailable")
+
+    def test_fresh_snapshot_preserves_unknown_and_heartbeat_age(self):
+        data = runtime_data(self.now)
+        data["queue_depth"] = True
+        data["installed_commit"] = "f" * 39
+        data["timers"]["commandos-heartbeat.timer"] = "arbitrary"
+        data["heartbeat"]["last_heartbeat_at"] = "2026-12-07T09:14:59Z"
+        data["inventory"]["observed_at"] = "2026-12-07T09:32:00Z"
+        self.write(data)
+        runtime = self.runtime()
+        self.assertEqual(runtime["state"], "Fresh")
+        self.assertEqual(runtime["heartbeat_state"], "Stale")
+        self.assertTrue(all(runtime[key] is None for key in ("queue", "revision", "timer", "inventory")))
+
+    def test_missing_remote_invalid_and_oversized_snapshots_stay_unavailable(self):
+        self.assertEqual(self.runtime()["state"], "Unavailable")
+        self.assertEqual(_runtime_snapshot("//remote.invalid/copy/snapshot.json")["state"], "Unavailable")
+        self.assertEqual(_runtime_snapshot(self.snapshot.parent)["state"], "Unavailable")
+        for data in ("no JSON", "[]", '{"as_of": 0, "as_of": 1}', " " * (_SNAPSHOT_LIMIT + 1)):
+            with self.subTest(length=len(data)):
+                self.snapshot.write_text(data, encoding="utf-8")
+                self.assertEqual(self.runtime()["state"], "Unavailable")
 
 
 class LayerPolicyTests(unittest.TestCase):
@@ -237,9 +310,11 @@ class NativeHQViewsTests(unittest.TestCase):
 
         evidence = self.root / "fixture.json"
         evidence.write_text(json.dumps(dashboard_model()), encoding="utf-8")
+        latest = self.root / "dashboard-snapshot.json"
+        latest.write_text(json.dumps(runtime_data(datetime.now(timezone.utc))), encoding="utf-8")
         script = Path(__file__).resolve().parents[1] / "scripts" / "layer2_hq.py"
         arguments = [sys.executable, "-E", "-S", "-B", str(script), "--hq-source", str(SOURCE),
-                     "--evidence", str(evidence), "--print-launch-url"]
+                     "--evidence", str(evidence), "--layer1-snapshot", str(latest), "--print-launch-url"]
         child = subprocess.Popen(arguments, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  encoding="utf-8")
         lines = Queue()
@@ -273,21 +348,27 @@ class NativeHQViewsTests(unittest.TestCase):
             self.assertEqual(status, 204)
             auth = {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
             path = headers["Location"] + "layers/layer1/"
+            status, _, public = request("GET", path)
+            self.assertEqual(status, 303)
+            self.assertNotIn("Owner-local Layer 1 snapshot", public)
             status, headers, content = request("GET", path, auth)
             self.assertEqual(status, 200)
             self.assertEqual(headers.get_all("Content-Security-Policy"), [csp()])
             self.assertIn('data-initial="layer1"', content)
             self.assertIn("Synthetic CLI evidence", content)
             self.assertIn("60 of 60 controls", content)
+            self.assertIn("<td>Queued and leased tasks</td><td>0</td>", content)
             self.assertFalse(launch.fragment in content)
             self.assertFalse(auth["Cookie"].split("=", 1)[1] in content)
 
             model = dashboard_model()
             model["evidence_date"] = "Changed synthetic CLI evidence"
             evidence.write_text(json.dumps(model), encoding="utf-8")
+            latest.unlink()
             status, _, content = request("GET", path, auth)
             self.assertEqual(status, 200)
             self.assertIn("Changed synthetic CLI evidence", content)
+            self.assertIn("<td>Snapshot freshness</td><td>Unavailable</td>", content)
         finally:
             if child.poll() is None:
                 child.terminate()

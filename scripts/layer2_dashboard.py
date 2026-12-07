@@ -182,7 +182,7 @@ def overview(model, owner_home):
                    owner_action)
 
 
-def layer_one(model):
+def layer_one(model, runtime_snapshot):
     first = model["layer1"]
     actions = links(first["links"])
     statuses = [
@@ -191,8 +191,27 @@ def layer_one(model):
     access = [
         row(html(device), html(current), html(detail)) for device, current, detail in first["access"]
     ]
+    runtime = ""
+    if runtime_snapshot is not None:
+        fields = [
+            ("Snapshot freshness", runtime_snapshot["state"]),
+            ("Snapshot timestamp (UTC)", runtime_snapshot["as_of"]),
+            ("Installed revision", runtime_snapshot["revision"]),
+            ("Queued and leased tasks", runtime_snapshot["queue"]),
+            ("Heartbeat timer", runtime_snapshot["timer"]),
+            ("Heartbeat freshness", runtime_snapshot["heartbeat_state"]),
+            ("Last verified heartbeat (UTC)", runtime_snapshot["heartbeat"]),
+            ("Adapter inventory", runtime_snapshot["inventory"]),
+        ]
+        runtime = block("Owner-local Layer 1 snapshot",
+                        table(("Field", "Value"),
+                              [row(html(label), number(None) if value is None else html(value))
+                               for label, value in fields]),
+                        "Read from the selected local dashboard snapshot when this private page loads. "
+                        "The snapshot freshness limit is 15 minutes.")
     return section("layer1", "Layer 1 · Infrastructure & control", first["description"],
                    tiles(first["cards"])
+                   + runtime
                    + block("Release and operating gates", table(("Gate", "State", "Latest evidence"), statuses))
                    + block("Owner access", table(("Device", "Current access", "Boundary"), access) + actions)
                    + block("Certification checkpoints", table(("Clock basis", "Earliest time", "Condition"),
@@ -253,7 +272,7 @@ def layer_two(model):
                    + block("60-control register", controls_table(model)))
 
 
-def render_hq(model, *, initial="layer2", owner_home=None):
+def render_hq(model, *, initial="layer2", owner_home=None, runtime_snapshot=None):
     validate(model)
     if initial not in PAGES or (owner_home is not None and not OWNER_PATH.fullmatch(owner_home)):
         raise ValueError("Invalid dashboard route")
@@ -268,7 +287,7 @@ def render_hq(model, *, initial="layer2", owner_home=None):
         f'<nav class="tabs" aria-label="Dashboard layers">{navigation}</nav></div></header>'
         '<main class="frame report"><p class="notice"><strong>Evidence preview</strong> · '
         f'{html(model["evidence_date"])} · saved operating evidence, exact CI and scoped synthetic results</p>'
-        + overview(model, owner_home) + layer_one(model) + layer_two(model)
+        + overview(model, owner_home) + layer_one(model, runtime_snapshot if owner_home else None) + layer_two(model)
         + '<footer class="foot">Read-only evidence. Source and test denominators stay separate.</footer></main>'
         f'<script>{JS}</script></body></html>\n'
     )

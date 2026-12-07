@@ -1,14 +1,22 @@
 """Opt in to local layer views inside the existing CommandOS HQ owner session."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
+import os
 import re
 from pathlib import Path
+import stat
 import sys
 from threading import Lock
 from types import ModuleType
 from uuid import uuid4
 from http import HTTPStatus
+
+from adapter_inventory import INVENTORY_INTERVAL
+from adapter_oci_usage import utc_text, utc_time
+from dashboard_snapshot import HEARTBEAT_MAX_AGE, REVISION, UNIT_STATES
+from private_task_broker import unique_fields
 
 
 _LOOPBACK = "127.0.0.1"
@@ -18,6 +26,8 @@ _VIEWS = {"layers/": "layer2", **{
 }}
 _NAV_LINK = '<a href="layers/">Layer views</a>'
 _LOOKUP_LOCK = Lock()
+_SNAPSHOT_LIMIT = 64000
+_HEARTBEAT_TIMER = "commandos-heartbeat.timer"
 
 
 def _local_path(value):
@@ -28,6 +38,68 @@ def _local_path(value):
     if str(resolved).startswith(("\\\\", "//")):
         raise ValueError("Select a local path")
     return resolved
+
+
+def _runtime_snapshot(path, *, now=None):
+    """Read the owner's local projection and return only the UI's fixed fields."""
+    empty = {"state": "Unavailable", "as_of": None, "revision": None, "queue": None,
+             "timer": None, "heartbeat": None, "heartbeat_state": None, "inventory": None}
+    try:
+        source = Path(path)
+        if str(source).startswith(("\\\\", "//")):
+            return empty
+        original = source.lstat()
+        if (not stat.S_ISREG(original.st_mode)
+                or getattr(original, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or original.st_size > _SNAPSHOT_LIMIT):
+            return empty
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(_local_path(source), flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(original, opened):
+                return empty
+            raw = stream.read(_SNAPSHOT_LIMIT + 1)
+        if len(raw) > _SNAPSHOT_LIMIT:
+            return empty
+        snapshot = json.loads(raw, object_pairs_hook=unique_fields)
+    except (OSError, ValueError, RecursionError):
+        return empty
+    if not isinstance(snapshot, dict):
+        return empty
+    now = datetime.now(timezone.utc) if now is None else now
+    observed = utc_time(snapshot.get("as_of"))
+    max_age = timedelta(seconds=HEARTBEAT_MAX_AGE)
+    if observed is None or observed > now:
+        return empty
+    result = {**empty, "as_of": utc_text(observed)}
+    if now - observed > max_age:
+        return {**result, "state": "Stale"}
+
+    result["state"] = "Fresh"
+    revision = snapshot.get("installed_commit")
+    queue = snapshot.get("queue_depth")
+    if isinstance(revision, str) and REVISION.fullmatch(revision):
+        result["revision"] = revision
+    if type(queue) is int and 0 <= queue < (1 << 63):
+        result["queue"] = queue
+    timers = snapshot.get("timers")
+    timer = timers.get(_HEARTBEAT_TIMER) if isinstance(timers, dict) else None
+    if isinstance(timer, str) and timer in UNIT_STATES:
+        result["timer"] = timer
+    heartbeat = snapshot.get("heartbeat")
+    if isinstance(heartbeat, dict) and type(heartbeat.get("stale")) is bool:
+        last_heartbeat = utc_time(heartbeat.get("last_heartbeat_at"))
+        if last_heartbeat is not None and last_heartbeat <= observed:
+            result["heartbeat"] = utc_text(last_heartbeat)
+            result["heartbeat_state"] = "Stale" if heartbeat["stale"] or now - last_heartbeat > max_age else "Fresh"
+    inventory = snapshot.get("inventory")
+    if isinstance(inventory, dict) and inventory.get("status") == "verified":
+        last_inventory = utc_time(inventory.get("observed_at"))
+        if (type(inventory.get("stale")) is bool and last_inventory is not None
+                and last_inventory <= observed):
+            expired = now - last_inventory > timedelta(seconds=INVENTORY_INTERVAL + 300)
+            result["inventory"] = "Stale" if inventory["stale"] or expired else "Verified at snapshot"
+    return result
 
 
 def load_hq(source_directory):
@@ -87,7 +159,7 @@ def _checked_policy(value):
 
 
 def create_server(hq, *, load_model, renderer=None, policy=None, port=0, evidence_root=None,
-                  announce_owner=False):
+                  announce_owner=False, load_runtime=None):
     """Create one native HQ owner session with the optional authenticated layer routes.
 
     The owner model loader takes no request parameters. The renderer accepts
@@ -122,7 +194,10 @@ def create_server(hq, *, load_model, renderer=None, policy=None, port=0, evidenc
                 return self.send_content(HTTPStatus.SEE_OTHER, "Open the owner session.",
                                          extra_headers=(("Location", "/unlock"),))
             try:
-                page = renderer(load_model(), initial=initial, owner_home=self.server.dashboard_path)
+                options = {"initial": initial, "owner_home": self.server.dashboard_path}
+                if load_runtime is not None:
+                    options["runtime_snapshot"] = load_runtime()
+                page = renderer(load_model(), **options)
                 if not isinstance(page, str):
                     raise TypeError("The layer renderer must return text")
             except Exception:
@@ -164,6 +239,8 @@ def main(argv=None):
                         help="Existing local native HQ source directory")
     parser.add_argument("--evidence", type=Path, required=True,
                         help="Prepared local JSON evidence for the layer views")
+    parser.add_argument("--layer1-snapshot", type=Path,
+                        help="Optional existing owner-local dashboard-snapshot.json export, refreshed on authenticated page load")
     parser.add_argument("--port", type=int, default=0,
                         help="Loopback port. Zero selects an available port")
     parser.add_argument("--print-launch-url", action="store_true",
@@ -186,7 +263,11 @@ def main(argv=None):
 
         # Validate the actual renderer and model before issuing a one-use token.
         render_hq(load_model())
-        server = create_server(hq, load_model=load_model, port=args.port, announce_owner=True)
+        def load_runtime():
+            return _runtime_snapshot(args.layer1_snapshot)
+
+        server = create_server(hq, load_model=load_model, port=args.port, announce_owner=True,
+                               load_runtime=load_runtime if args.layer1_snapshot is not None else None)
     except (OSError, ImportError, ValueError, KeyError, TypeError) as exc:
         parser.error(f"Cannot start local HQ: {exc}")
 
