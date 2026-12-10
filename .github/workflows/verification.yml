@@ -1,0 +1,25 @@
+name: CommandOS verification
+on:
+  push:
+    branches: [main, 'phase2/**', 'phase3/**', 'phase4/**', 'cursor/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - name: Stage exact CI commit and rerun candidate tests
+        if: ${{ hashFiles('scripts/stage_release.py') != '' }}
+        run: python3 scripts/stage_release.py --repo . --commit "$GITHUB_SHA" --releases "$RUNNER_TEMP/commandos-releases"
