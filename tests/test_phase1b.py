@@ -28,6 +28,8 @@ import nexus_worker
 import private_task_ledger as ledger
 import stage_release
 
+RELEASE_PACKAGE = json.loads((Path(__file__).resolve().parents[1] / "release-package.json").read_text(encoding="utf-8"))
+
 
 def owner_file(path, text, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,10 +60,14 @@ class Phase1B(unittest.TestCase):
         for name in adapter_registry.ADAPTERS:
             result = dispatch.run(loaded, name, {})
             self.assertIsInstance(result, dict)
-            self.assertIn(name + ".py", stage_release.RUNTIME)
-        self.assertIn("systemd/commandos-heartbeat.service", stage_release.FILES)
+            self.assertIn("scripts/" + name + ".py", RELEASE_PACKAGE["runtime"])
+        self.assertIn("systemd/commandos-heartbeat.service", RELEASE_PACKAGE["heartbeat_units"])
         service = Path(__file__).resolve().parents[1] / "systemd" / "commandos-heartbeat.service"
-        self.assertIn("Restart=on-failure", service.read_text(encoding="utf-8"))
+        service_text = service.read_text(encoding="utf-8")
+        self.assertIn("Restart=no", service_text)
+        self.assertIn("StartLimitIntervalSec=20min", service_text)
+        self.assertIn("StartLimitBurst=6", service_text)
+        self.assertNotIn("RestartSec=30s", service_text)
         self.assertIn('"spend_usd": None', Path(nexus_worker.__file__).read_text(encoding="utf-8"))
         self.assertIn("lease_token=?", Path(ledger.__file__).read_text(encoding="utf-8"))
 

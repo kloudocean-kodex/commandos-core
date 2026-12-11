@@ -4,17 +4,33 @@ Run from a reviewed checkout, outside the Nexus worker service. No public
 issue dispatch, network fetch, credentials, IAM changes or root required.
 """
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
 
-from stage_release import git, stage
+from stage_release import CONTRACT_GROUPS, CONTRACT_PATH, git, validate_contract
 from activate_release import activate, validate, probe, ctl, TIMER
 
 
+def verify_candidate_sources(repo, candidate, commit):
+    """Bind every packaged source file to the approved Git commit."""
+    contract_path = candidate / CONTRACT_PATH
+    expected_contract = git(repo, "show", commit + ":" + CONTRACT_PATH)
+    if contract_path.is_symlink() or not contract_path.is_file() or contract_path.read_bytes() != expected_contract:
+        raise ValueError("Imported runtime artifact contract differs from the approved Git commit")
+    contract = validate_contract(expected_contract)
+    for group in CONTRACT_GROUPS:
+        for name in contract[group]:
+            path = candidate / name
+            expected = git(repo, "show", commit + ":" + name)
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != expected:
+                raise ValueError("Imported runtime artifact differs from the approved Git commit: " + name)
+    return contract
+
+
 def reconcile(repo, root, commit, *, verify_rollback=False):
+    import fcntl
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Full reviewed commit required")
     repo, root = Path(repo).resolve(), Path(root).resolve()
@@ -34,8 +50,9 @@ def reconcile(repo, root, commit, *, verify_rollback=False):
         releases = root / "releases"
         candidate = releases / commit
         if not candidate.exists() and not candidate.is_symlink():
-            stage(repo, commit, releases)
+            raise FileNotFoundError("The exact tested CI runtime artifact must be imported before activation")
         validate(candidate, commit)
+        verify_candidate_sources(repo, candidate, commit)
         result = activate(root, commit, verify_rollback=verify_rollback)
         if result.get("installed") != commit:
             raise RuntimeError("Activation result mismatch")

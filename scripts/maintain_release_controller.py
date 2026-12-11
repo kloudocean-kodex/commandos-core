@@ -2,23 +2,37 @@
 """Replace the installed RELEASE modules between two reviewed Git revisions."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
-import fcntl
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
+import time
 
 from activate_release import ctl
 from release_controller import syncdir
-from release_controller_attestation import MODULES, inspect, read_regular, reference_file, verify_revision
+from release_controller_attestation import MODULES, digest, inspect, read_regular, reference_file, verify_revision
 
 SERVICE = "commandos-release.service"
 TIMER = "commandos-release.timer"
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
+
+
+@contextmanager
+def maintenance_guard(root):
+    """Serialize the full maintenance/recovery transaction across service checks."""
+    import fcntl
+    path = Path(root) / ".release-maintenance.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def exchange(first, second):
@@ -66,7 +80,123 @@ def verify_service():
         raise RuntimeError("Release service did not finish successfully")
 
 
-def maintain(root, repo, previous, candidate, unit_dir):
+def write_transaction(path, data):
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".maintenance-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+        syncdir(path.parent)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def module_directory_matches(directory, repo, revision):
+    try:
+        for name in MODULES:
+            expected = reference_file(repo, revision, "scripts/" + name)
+            if digest(read_regular(directory / name)) != digest(expected):
+                return False
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _transaction_backup(control, transaction):
+    relative = transaction.get("backup")
+    if not isinstance(relative, str) or "\\" in relative:
+        raise ValueError("Invalid maintenance backup path")
+    path = PurePosixPath(relative)
+    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        raise ValueError("Invalid maintenance backup path")
+    backup = control.joinpath(*path.parts)
+    if backup.is_symlink() or any(parent.is_symlink() for parent in backup.parents if parent != control.parent):
+        raise ValueError("Unsafe maintenance backup path")
+    if control not in backup.parents:
+        raise ValueError("Maintenance backup escaped controller directory")
+    return backup
+
+
+def _recover_interrupted(root, repo, unit_dir):
+    """Recover a SIGKILLed maintenance run before considering another update."""
+    control = root / "release-controller"
+    pending = []
+    for path in control.glob("maintenance-*.json"):
+        if path.is_symlink():
+            raise ValueError("Unsafe maintenance transaction record")
+        try:
+            data = json.loads(read_regular(path))
+        except FileNotFoundError:
+            continue
+        if isinstance(data, dict) and data.get("status") == "pending":
+            pending.append((path, data))
+    if not pending:
+        return None
+    if len(pending) != 1:
+        raise RuntimeError("Multiple interrupted maintenance transactions require owner review")
+    record_path, transaction = pending[0]
+    previous, candidate = transaction.get("previous"), transaction.get("candidate")
+    if (not isinstance(previous, str) or not isinstance(candidate, str) or previous == candidate
+            or transaction.get("timer_was_active") is not True):
+        raise ValueError("Invalid interrupted maintenance transaction")
+    verify_revision(repo, previous)
+    verify_revision(repo, candidate)
+    verify_units(repo, previous, candidate, unit_dir)
+    backup = _transaction_backup(control, transaction)
+    runtime = transaction.get("runtime")
+    if not isinstance(runtime, str) or not re.fullmatch(r"[0-9a-f]{40}", runtime):
+        raise ValueError("Invalid interrupted runtime marker")
+    current = control / "bin"
+    if not module_directory_matches(current, repo, previous) and not module_directory_matches(current, repo, candidate):
+        raise RuntimeError("Interrupted controller modules match neither reviewed revision")
+
+    # The journal is persisted before the original timer stop. Stop it again here
+    # so recovery is safe whether interruption happened before or after exchange.
+    ctl("stop", TIMER)
+    with ExitStack() as locks:
+        import fcntl
+        for file in (control / "lock", root / ".release-coordinator.lock", root / ".activate.lock"):
+            fd = os.open(file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            lock = locks.enter_context(os.fdopen(fd, "w"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        release = properties(SERVICE, "ActiveState", "Job")
+        if release.get("ActiveState") != "inactive" or release.get("Job") != "":
+            raise RuntimeError("Release service still has work in progress")
+        report = check_idle(root, repo, previous, runtime)
+        if not module_directory_matches(current, repo, previous):
+            if (not module_directory_matches(backup, repo, previous)
+                    or not module_directory_matches(current, repo, candidate)):
+                raise RuntimeError("Interrupted maintenance backup cannot safely restore the previous controller")
+            exchange(current, backup)
+            syncdir(backup.parent)
+            syncdir(control)
+        if not inspect(root, repo, previous)["controller_matches_reference"]:
+            raise RuntimeError("Previous controller did not verify after interrupted maintenance recovery")
+    verify_service()
+    ctl("start", TIMER)
+    ctl("is-active", "--quiet", TIMER)
+    transaction.update({"status": "failed-recovered", "phase": "restored-previous-controller",
+                        "recovered_at_unix": int(time.time()), "runtime": report["runtime_marker"]})
+    write_transaction(record_path, transaction)
+    return {"status": "interrupted-maintenance-recovered", "previous": previous,
+            "candidate": candidate, "runtime": report["runtime_marker"]}
+
+
+def recover_interrupted(root, repo, unit_dir):
+    root = Path(root)
+    with maintenance_guard(root):
+        return _recover_interrupted(root, repo, unit_dir)
+
+
+def _maintain_locked(root, repo, previous, candidate, unit_dir):
+    root = Path(root)
+    recovered = _recover_interrupted(root, repo, unit_dir)
+    if recovered is not None:
+        return recovered
     verify_revision(repo, previous)
     verify_revision(repo, candidate)
     control = root / "release-controller"
@@ -96,10 +226,24 @@ def maintain(root, repo, previous, candidate, unit_dir):
     syncdir(backup.parent)
     syncdir(control)
 
+    transaction_path = control / f"maintenance-{candidate}-{time.time_ns()}.json"
+    transaction = {
+        "schema": 1,
+        "status": "pending",
+        "phase": "prepared",
+        "previous": previous,
+        "candidate": candidate,
+        "runtime": runtime,
+        "backup": backup.relative_to(control).as_posix(),
+        "timer_was_active": True,
+        "started_at_unix": int(time.time()),
+    }
+    write_transaction(transaction_path, transaction)
     changed = False
     try:
         ctl("stop", TIMER)
         with ExitStack() as locks:
+            import fcntl
             for file in (control / "lock", root / ".release-coordinator.lock", root / ".activate.lock"):
                 fd = os.open(file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
                 lock = locks.enter_context(os.fdopen(fd, "w"))
@@ -113,21 +257,46 @@ def maintain(root, repo, previous, candidate, unit_dir):
             changed = True
             syncdir(backup.parent)
             syncdir(control)
+            transaction["phase"] = "exchanged"
+            write_transaction(transaction_path, transaction)
         if not check_idle(root, repo, candidate, runtime)["controller_matches_reference"]:
             raise RuntimeError("Candidate modules failed post-exchange attestation")
         verify_service()
         ctl("start", TIMER)
         ctl("is-active", "--quiet", TIMER)
-    except BaseException:
+        transaction.update({"status": "completed", "phase": "verified-and-restored-timer",
+                            "completed_at_unix": int(time.time())})
+        write_transaction(transaction_path, transaction)
+    except BaseException as exc:
         try:
-            if changed:
+            previous_active = module_directory_matches(current, repo, previous)
+            candidate_active = module_directory_matches(current, repo, candidate)
+            if not previous_active:
+                if not module_directory_matches(backup, repo, previous):
+                    raise RuntimeError("Previous controller backup cannot be verified")
                 exchange(current, backup)
                 syncdir(backup.parent)
                 syncdir(control)
-        finally:
+                changed = True
+            if not module_directory_matches(current, repo, previous):
+                raise RuntimeError("Previous controller did not verify after rollback")
+            if changed or candidate_active:
+                verify_service()
             ctl("start", TIMER)
+            ctl("is-active", "--quiet", TIMER)
+            transaction.update({"status": "failed-recovered", "phase": "restored-previous-controller",
+                                "failure_type": type(exc).__name__, "recovered_at_unix": int(time.time())})
+            write_transaction(transaction_path, transaction)
+        except BaseException:
+            # Leave a pending record for deterministic recovery on the next invocation.
+            pass
         raise
     return {"status": "updated", "candidate": candidate, "runtime": runtime, "backup": str(backup)}
+
+
+def maintain(root, repo, previous, candidate, unit_dir):
+    with maintenance_guard(root):
+        return _maintain_locked(root, repo, previous, candidate, unit_dir)
 
 
 def main():

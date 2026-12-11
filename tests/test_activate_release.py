@@ -1,7 +1,7 @@
 import hashlib
 import json
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 import unittest
@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import activate_release as a
 
 
+@unittest.skipUnless(sys.platform == "linux", "activation uses Linux advisory locks and systemd units")
 class ActivationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -22,14 +23,45 @@ class ActivationTests(unittest.TestCase):
         (self.runtime / "old.txt").write_text("known-good")
         self.candidate = self.root / "releases" / self.new
         self.candidate.mkdir(parents=True)
+        self.contract = {
+            "schema": 1,
+            "runtime": ["scripts/nexus_worker.py", "scripts/archive_inventory.py",
+                        "scripts/archive_ingest.py", "scripts/archive_transfer.py",
+                        "scripts/integration_demo.py", "scripts/nexus_heartbeat.py",
+                        "scripts/scheduled_report_delivery.py"],
+            "heartbeat_units": ["systemd/commandos-heartbeat.service", "systemd/commandos-heartbeat.timer"],
+            "support": ["scripts/stage_release.py", "scripts/activate_release.py"],
+            "tests": ["tests/test_fixture.py"],
+            "smoke_imports": ["nexus_worker", "nexus_heartbeat", "scheduled_report_delivery"],
+        }
+        contract_raw = json.dumps(self.contract).encode()
+        (self.candidate / a.CONTRACT_PATH).write_bytes(contract_raw)
         hashes = {}
-        for name in a.FILES:
+        names = [a.CONTRACT_PATH, *(name for group in ("runtime", "heartbeat_units", "support", "tests")
+                                    for name in self.contract[group])]
+        for name in names:
             p = self.candidate / name
             p.parent.mkdir(exist_ok=True)
-            raw = b"def run_demo(): return {}\n"
+            if name == a.CONTRACT_PATH:
+                raw = contract_raw
+            elif name == "scripts/integration_demo.py":
+                raw = b"def run_demo(): return {}\n"
+            elif name.startswith("tests/"):
+                raw = b"import unittest\nclass T(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n"
+            else:
+                raw = b"VALUE = 'old'\n"
             p.write_bytes(raw)
             hashes[name] = hashlib.sha256(raw).hexdigest()
-        (self.candidate / "manifest.json").write_text(json.dumps(dict(schema=1, commit=self.new, tests="passed", activated=False, files=hashes)))
+        for source_name in self.contract["runtime"]:
+            name = PurePosixPath(source_name).name
+            flat = self.candidate / "runtime" / name
+            raw = (self.candidate / source_name).read_bytes()
+            flat.parent.mkdir(parents=True, exist_ok=True)
+            flat.write_bytes(raw)
+            hashes["runtime/" + name] = hashlib.sha256(raw).hexdigest()
+        (self.candidate / "manifest.json").write_text(json.dumps(dict(
+            schema=2, commit=self.new, contract_sha256=hashlib.sha256(contract_raw).hexdigest(),
+            tests="passed", installed_runtime_smoke="passed", activated=False, files=hashes)))
 
     def test_success_preserves_old_runtime(self):
         with patch.object(a, "ctl"), patch.object(a, "probe"):
@@ -38,15 +70,18 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual((self.runtime / "installed-commit").read_text().strip(), self.new)
         self.assertEqual((Path(result["backup"]) / "old.txt").read_text(), "known-good")
         for name in ("archive_inventory.py", "archive_ingest.py", "archive_transfer.py"):
-            self.assertEqual((self.runtime / name).read_bytes(), (self.candidate / "scripts" / name).read_bytes())
+            self.assertEqual((self.runtime / name).read_bytes(), (self.candidate / "runtime" / name).read_bytes())
 
     def test_archive_import_failure_does_not_stop_worker(self):
         bad = self.candidate / "scripts/archive_ingest.py"
+        flat = self.candidate / "runtime/archive_ingest.py"
         raw = b"import missing_archive_dependency\n"
         bad.write_bytes(raw)
+        flat.write_bytes(raw)
         manifest = self.candidate / "manifest.json"
         parsed = json.loads(manifest.read_text())
         parsed["files"]["scripts/archive_ingest.py"] = hashlib.sha256(raw).hexdigest()
+        parsed["files"]["runtime/archive_ingest.py"] = hashlib.sha256(raw).hexdigest()
         manifest.write_text(json.dumps(parsed))
         with patch.object(a, "ctl") as ctl:
             with self.assertRaises(subprocess.CalledProcessError):

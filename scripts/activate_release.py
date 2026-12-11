@@ -3,20 +3,20 @@ Never invoked by public issues. Preserve the previous runtime for recovery.
 """
 import argparse
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from stage_release import FILES, HEARTBEAT_UNITS, RUNTIME
+from stage_release import CONTRACT_PATH, validate_contract
 
 TIMER = "commandos-nexus.timer"
 SERVICE = "commandos-nexus.service"
+HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
 HEARTBEAT_SERVICE, HEARTBEAT_TIMER = HEARTBEAT_UNITS
 
 
@@ -33,8 +33,22 @@ def validate(candidate, commit):
     if manifest_path.is_symlink():
         raise ValueError("Invalid manifest")
     m = json.loads(manifest_path.read_text())
-    if (m.get("schema") != 1 or m.get("commit") != commit or m.get("tests") != "passed"
-            or m.get("activated") is not False or set(m.get("files", {})) != set(FILES)):
+    contract_path = candidate / CONTRACT_PATH
+    if contract_path.is_symlink() or not contract_path.is_file():
+        raise ValueError("Invalid release package contract")
+    contract_raw = contract_path.read_bytes()
+    contract = validate_contract(contract_raw)
+    if set(PurePosixPath(name).name for name in contract["heartbeat_units"]) != set(HEARTBEAT_UNITS):
+        raise ValueError("Unsupported heartbeat unit set")
+    expected_files = {CONTRACT_PATH, *(name for group in ("runtime", "heartbeat_units", "support", "tests")
+                                       for name in contract[group])}
+    expected_files.update("runtime/" + PurePosixPath(name).name for name in contract["runtime"])
+    if not isinstance(m.get("files"), dict):
+        raise ValueError("Invalid staging file manifest")
+    if (m.get("schema") != 2 or m.get("commit") != commit or m.get("tests") != "passed"
+            or m.get("installed_runtime_smoke") != "passed"
+            or m.get("contract_sha256") != hashlib.sha256(contract_raw).hexdigest()
+            or m.get("activated") is not False or set(m.get("files", {})) != expected_files):
         raise ValueError("Invalid staging manifest")
     for name, digest in m["files"].items():
         p = candidate / name
@@ -42,6 +56,10 @@ def validate(candidate, commit):
             raise ValueError("Symlink directory")
         if p.is_symlink() or not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != digest:
             raise ValueError("Candidate integrity mismatch: " + name)
+    for source_name in contract["runtime"]:
+        installed_name = "runtime/" + PurePosixPath(source_name).name
+        if m["files"].get(source_name) != m["files"].get(installed_name):
+            raise ValueError("Flattened runtime differs from its pinned source: " + source_name)
     return m
 
 
@@ -124,6 +142,7 @@ def sync_heartbeat(directory, expected, other, *, enable=True):
 
 
 def activate(root, commit, *, verify_rollback=False):
+    import fcntl
     root = Path(root)
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Full reviewed commit required")
@@ -134,6 +153,7 @@ def activate(root, commit, *, verify_rollback=False):
     with (root / ".activate.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         m = validate(candidate, commit)
+        contract = validate_contract((candidate / CONTRACT_PATH).read_bytes())
         if runtime.is_symlink() or not runtime.is_dir():
             raise ValueError("Existing runtime required")
         old = (runtime / "installed-commit").read_text().strip()
@@ -157,9 +177,10 @@ def activate(root, commit, *, verify_rollback=False):
         with tempfile.TemporaryDirectory(prefix=".activation-", dir=root) as tmp:
             prepared = Path(tmp) / "runtime"
             prepared.mkdir(mode=0o700)
-            for name in RUNTIME:
-                raw = (candidate / "scripts" / name).read_bytes()
-                if hashlib.sha256(raw).hexdigest() != m["files"]["scripts/" + name]:
+            for source_name in contract["runtime"]:
+                name = PurePosixPath(source_name).name
+                raw = (candidate / "runtime" / name).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != m["files"]["runtime/" + name]:
                     raise ValueError("Candidate changed after verification")
                 p = prepared / name
                 p.write_bytes(raw)
@@ -173,9 +194,11 @@ def activate(root, commit, *, verify_rollback=False):
                 path.write_bytes(raw)
                 path.chmod(0o600)
             (prepared / "installed-commit").write_text(commit + "\n")
-            smoke = "import archive_ingest; from integration_demo import run_demo; run_demo()"
-            subprocess.run([sys.executable, "-B", "-c", smoke],
-                           cwd=prepared, check=True, timeout=30,
+            smoke = ("import importlib, sys; "
+                     "[importlib.import_module(name) for name in sys.argv[1:]]; "
+                     "import archive_ingest; from integration_demo import run_demo; run_demo()")
+            subprocess.run([sys.executable, "-B", "-c", smoke, *contract["smoke_imports"]],
+                           cwd=prepared, check=True, timeout=60,
                            env={"PATH": os.defpath, "HOME": str(tmp), "LANG": "C.UTF-8"})
             def stop():
                 ctl("stop", TIMER)

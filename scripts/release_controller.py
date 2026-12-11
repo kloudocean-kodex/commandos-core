@@ -2,7 +2,6 @@
 Only a locally approved full SHA is consumed; public jobs cannot approve code.
 """
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -70,6 +69,7 @@ def checkout(repo, target):
 
 def recover(root, previous, target):
     """Conservatively restore the previously recorded runtime after interruption."""
+    import fcntl
     previous, target = sha(previous), sha(target)
     if previous == target:
         raise ValueError("Invalid transaction")
@@ -110,6 +110,7 @@ def recover(root, previous, target):
 
 
 def tick(root):
+    import fcntl
     root = Path(root).resolve()
     control = root / "release-controller"
     control.mkdir(mode=0o700, exist_ok=True)

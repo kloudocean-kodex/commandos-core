@@ -1,4 +1,7 @@
 from pathlib import Path
+import json
+import multiprocessing
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,6 +10,17 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import maintain_release_controller as m
+
+
+def _kill_after_exchange(root, repo, previous, candidate, units):
+    exchange = m.exchange
+
+    def terminate(first, second):
+        exchange(first, second)
+        os._exit(86)
+
+    m.exchange = terminate
+    m.maintain(root, repo, previous, candidate, units)
 
 
 @unittest.skipUnless(sys.platform == "linux", "uses Linux atomic directory exchange")
@@ -70,6 +84,11 @@ class MaintenanceTests(unittest.TestCase):
         result = self.maintain()
         self.assertEqual(result["status"], "updated")
         self.installed("new")
+        self.ctl.assert_any_call("start", m.SERVICE)
+        transaction = next((self.root / "release-controller").glob("maintenance-*.json"))
+        saved = json.loads(transaction.read_text())
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(saved["runtime"], self.previous)
         self.assertEqual(self.maintain()["status"], "already-installed")
         for name in m.MODULES:
             self.assertEqual((Path(result["backup"]) / name).read_text(), "VALUE = 'old'\n")
@@ -78,15 +97,85 @@ class MaintenanceTests(unittest.TestCase):
         self.installed("old")
 
     def test_failed_service_restores_predecessor_and_restarts_timer(self):
+        attempts = 0
+
         def systemctl(*args):
+            nonlocal attempts
             if args == ("start", m.SERVICE):
-                raise RuntimeError("Service failed")
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("Service failed")
 
         self.ctl.side_effect = systemctl
         with self.assertRaisesRegex(RuntimeError, "Service failed"):
             self.maintain()
         self.installed("old")
         self.ctl.assert_called_with("start", m.TIMER)
+
+    def test_locked_release_writer_blocks_exchange_and_restores_timer(self):
+        import fcntl
+        path = self.root / ".release-coordinator.lock"
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                self.maintain()
+        self.installed("old")
+        self.ctl.assert_called_with("start", m.TIMER)
+
+    def test_concurrent_maintenance_is_rejected_before_timer_changes(self):
+        import fcntl
+        path = self.root / ".release-maintenance.lock"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                self.maintain()
+        self.ctl.assert_not_called()
+        self.installed("old")
+
+    def test_hard_kill_after_exchange_recovers_previous_modules_and_timer(self):
+        process = multiprocessing.get_context("fork").Process(
+            target=_kill_after_exchange,
+            args=(self.root, self.repo, self.previous, self.candidate, self.units))
+        process.start()
+        process.join(timeout=10)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+            self.fail("Maintenance child did not reach the injected hard-kill point")
+        self.assertEqual(process.exitcode, 86)
+        pending = [json.loads(path.read_text()) for path in (self.root / "release-controller").glob("maintenance-*.json")]
+        self.assertEqual([state["status"] for state in pending], ["pending"])
+
+        result = m.recover_interrupted(self.root, self.repo, self.units)
+        self.assertEqual(result["status"], "interrupted-maintenance-recovered")
+        self.installed("old")
+        self.assertEqual((self.runtime / "installed-commit").read_text(), self.previous)
+        state = json.loads(next((self.root / "release-controller").glob("maintenance-*.json")).read_text())
+        self.assertEqual(state["status"], "failed-recovered")
+        self.ctl.assert_any_call("start", m.TIMER)
+
+    def test_recovery_stops_timer_if_interrupted_before_original_stop(self):
+        transaction = {
+            "schema": 1,
+            "status": "pending",
+            "phase": "prepared",
+            "previous": self.previous,
+            "candidate": self.candidate,
+            "runtime": self.previous,
+            "backup": ".modules-interrupted/modules-previous",
+            "timer_was_active": True,
+        }
+        record = self.root / "release-controller" / f"maintenance-{self.candidate}-interrupted.json"
+        record.write_text(json.dumps(transaction))
+
+        result = m.recover_interrupted(self.root, self.repo, self.units)
+
+        self.assertEqual(result["status"], "interrupted-maintenance-recovered")
+        calls = [call.args for call in self.ctl.call_args_list]
+        self.assertLess(calls.index(("stop", m.TIMER)), calls.index(("start", m.TIMER)))
+        self.installed("old")
 
     def test_pending_transaction_keeps_runtime_untouched(self):
         (self.bin.parent / "state.json").write_text('{"status":"pending"}')

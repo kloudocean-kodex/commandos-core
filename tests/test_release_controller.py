@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_controller as m
 
 
+@unittest.skipUnless(sys.platform == "linux", "release controller uses Linux advisory locks")
 class PersistentControllerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
