@@ -115,7 +115,13 @@ def _smoke_installed_runtime(candidate, contract, home):
     for filename in ("nexus_heartbeat.py", "scheduled_report_delivery.py"):
         target = runtime / filename
         if target.is_file():
-            subprocess.run([sys.executable, "-I", "-B", str(target), "--help"], cwd=home,
+            entrypoint = ("import pathlib, runpy, sys; "
+                          "root=pathlib.Path(sys.argv[1]).resolve(); "
+                          "target=pathlib.Path(sys.argv[2]).resolve(); "
+                          "sys.path.insert(0, str(root)); "
+                          "sys.argv=[str(target), '--help']; "
+                          "runpy.run_path(str(target), run_name='__main__')")
+            subprocess.run([sys.executable, "-I", "-B", "-c", entrypoint, str(runtime), str(target)], cwd=home,
                            env=env, check=True, stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, timeout=30)
     return "passed"
