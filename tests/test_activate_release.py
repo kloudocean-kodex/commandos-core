@@ -81,14 +81,15 @@ class ActivationTests(unittest.TestCase):
         self.addCleanup(self.root_pin.stop)
         (self.candidate / a.ARTIFACT_BUNDLE).write_bytes(bundle_bytes)
         (self.candidate / a.ARTIFACT_TRUSTED_ROOT).write_bytes(root_bytes)
+        architecture = a.host_architecture()
         proof = {
             "schema": 1,
             "repository": a.ARTIFACT_REPOSITORY,
             "repository_id": a.ARTIFACT_REPOSITORY_ID,
             "workflow": a.ARTIFACT_WORKFLOW,
             "commit": self.new,
-            "architecture": "X64",
-            "subject": f"commandos-runtime-{self.new}-X64",
+            "architecture": architecture,
+            "subject": f"commandos-runtime-{self.new}-{architecture}",
             "artifact_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
             "attestation_bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
             "trusted_root_sha256": hashlib.sha256(root_bytes).hexdigest(),

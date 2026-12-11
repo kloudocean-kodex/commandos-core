@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import tempfile
 import time

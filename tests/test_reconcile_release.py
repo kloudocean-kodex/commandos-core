@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import reconcile_release as m
+_verify_candidate_sources = m.verify_candidate_sources
 
 
 @unittest.skipUnless(sys.platform == "linux", "release coordination uses Linux advisory locks")
@@ -69,10 +70,10 @@ class ReleaseCoordinatorTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
         self.g.side_effect = lambda _repo, *args: expected[args[1].split(":", 1)[1]]
-        m.verify_candidate_sources(self.repo, candidate, self.new)
+        _verify_candidate_sources(self.repo, candidate, self.new)
         (candidate / "scripts/nexus_worker.py").write_bytes(b"changed\n")
         with self.assertRaisesRegex(ValueError, "differs from the approved Git commit"):
-            m.verify_candidate_sources(self.repo, candidate, self.new)
+            _verify_candidate_sources(self.repo, candidate, self.new)
 
     def test_wrong_checkout(self):
         self.g.side_effect = [self.old.encode()]

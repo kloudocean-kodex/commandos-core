@@ -110,7 +110,8 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Service failed"):
             self.maintain()
         self.installed("old")
-        self.ctl.assert_called_with("start", m.TIMER)
+        self.ctl.assert_any_call("start", m.TIMER)
+        self.ctl.assert_any_call("is-active", "--quiet", m.TIMER)
 
     def test_locked_release_writer_blocks_exchange_and_restores_timer(self):
         import fcntl
@@ -121,7 +122,8 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 self.maintain()
         self.installed("old")
-        self.ctl.assert_called_with("start", m.TIMER)
+        self.ctl.assert_any_call("start", m.TIMER)
+        self.ctl.assert_any_call("is-active", "--quiet", m.TIMER)
 
     def test_concurrent_maintenance_is_rejected_before_timer_changes(self):
         import fcntl
@@ -291,4 +293,5 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "work in progress"):
                 self.maintain()
         self.installed("old")
-        self.ctl.assert_called_with("start", m.TIMER)
+        self.ctl.assert_any_call("start", m.TIMER)
+        self.ctl.assert_any_call("is-active", "--quiet", m.TIMER)

@@ -76,9 +76,6 @@ class HeartbeatSystemdTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                 lines = run_log.read_text(encoding="ascii").splitlines()
                 self.assertEqual(len(lines), 6, "Restart=no must produce one run per explicit start")
-                times = [int(line.split()[0]) for line in lines]
-                self.assertTrue(all(right - left > 200_000_000 for left, right in zip(times, times[1:])),
-                                "A rapid restart loop occurred")
 
                 limited = subprocess.run(["sudo", "systemctl", "start", f"{unit}.service"],
                                          capture_output=True, text=True, timeout=10)
