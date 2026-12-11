@@ -19,6 +19,7 @@ SERVICE = "commandos-release.service"
 TIMER = "commandos-release.timer"
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
+RECOVERY_TIMER_RESTORE_TIMEOUT = 30
 
 
 @contextmanager
@@ -45,9 +46,9 @@ def exchange(first, second):
         raise OSError(error, os.strerror(error))
 
 
-def properties(unit, *names):
+def properties(unit, *names, timeout=15):
     result = subprocess.run(["systemctl", "--user", "show", unit, "--property", ",".join(names)],
-                            check=True, capture_output=True, text=True, timeout=15)
+                            check=True, capture_output=True, text=True, timeout=timeout)
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
@@ -154,31 +155,66 @@ def _recover_interrupted(root, repo, unit_dir):
     if not module_directory_matches(current, repo, previous) and not module_directory_matches(current, repo, candidate):
         raise RuntimeError("Interrupted controller modules match neither reviewed revision")
 
-    # The journal is persisted before the original timer stop. Stop it again here
-    # so recovery is safe whether interruption happened before or after exchange.
-    ctl("stop", TIMER)
-    with ExitStack() as locks:
-        import fcntl
-        for file in (control / "lock", root / ".release-coordinator.lock", root / ".activate.lock"):
-            fd = os.open(file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            lock = locks.enter_context(os.fdopen(fd, "w"))
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        release = properties(SERVICE, "ActiveState", "Job")
-        if release.get("ActiveState") != "inactive" or release.get("Job") != "":
-            raise RuntimeError("Release service still has work in progress")
-        report = check_idle(root, repo, previous, runtime)
-        if not module_directory_matches(current, repo, previous):
-            if (not module_directory_matches(backup, repo, previous)
-                    or not module_directory_matches(current, repo, candidate)):
-                raise RuntimeError("Interrupted maintenance backup cannot safely restore the previous controller")
-            exchange(current, backup)
-            syncdir(backup.parent)
-            syncdir(control)
-        if not inspect(root, repo, previous)["controller_matches_reference"]:
-            raise RuntimeError("Previous controller did not verify after interrupted maintenance recovery")
-    verify_service()
-    ctl("start", TIMER)
-    ctl("is-active", "--quiet", TIMER)
+    timer_stopped = False
+    try:
+        with ExitStack() as locks:
+            import fcntl
+            for file in (control / "lock", root / ".release-coordinator.lock", root / ".activate.lock"):
+                fd = os.open(file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                lock = locks.enter_context(os.fdopen(fd, "w"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release = properties(SERVICE, "ActiveState", "Job")
+            if release.get("ActiveState") != "inactive" or release.get("Job") != "":
+                raise RuntimeError("Release service still has work in progress")
+            # The journal exists before stopping the timer. First acquire every
+            # cooperating lock and prove the service idle, so a lock conflict or
+            # active job cannot strand the timer in the stopped state.
+            ctl("stop", TIMER)
+            timer_stopped = True
+            release = properties(SERVICE, "ActiveState", "Job")
+            if release.get("ActiveState") != "inactive" or release.get("Job") != "":
+                raise RuntimeError("Release service started while recovery stopped its timer")
+            report = check_idle(root, repo, previous, runtime)
+            if not module_directory_matches(current, repo, previous):
+                if (not module_directory_matches(backup, repo, previous)
+                        or not module_directory_matches(current, repo, candidate)):
+                    raise RuntimeError("Interrupted maintenance backup cannot safely restore the previous controller")
+                exchange(current, backup)
+                syncdir(backup.parent)
+                syncdir(control)
+            if not inspect(root, repo, previous)["controller_matches_reference"]:
+                raise RuntimeError("Previous controller did not verify after interrupted maintenance recovery")
+        verify_service()
+        ctl("start", TIMER)
+        ctl("is-active", "--quiet", TIMER)
+        timer_stopped = False
+    except BaseException as recovery_error:
+        if timer_stopped and module_directory_matches(current, repo, previous):
+            try:
+                deadline = time.monotonic() + RECOVERY_TIMER_RESTORE_TIMEOUT
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("Release service stayed busy; recovery timer remains stopped")
+                    release = properties(SERVICE, "ActiveState", "Job", timeout=min(15, remaining))
+                    if release.get("ActiveState") == "inactive" and release.get("Job") == "":
+                        ctl("start", TIMER)
+                        ctl("is-active", "--quiet", TIMER)
+                        timer_stopped = False
+                        break
+                    time.sleep(0.25)
+            except BaseException as timer_error:
+                raise RuntimeError(
+                    f"Interrupted controller recovery failed ({recovery_error}); "
+                    f"could not safely restore the release timer ({timer_error})"
+                ) from recovery_error
+        elif timer_stopped:
+            raise RuntimeError(
+                f"Interrupted controller recovery failed ({recovery_error}); "
+                "the previous controller is not verified live, so the release timer remains stopped "
+                "and the pending transaction requires owner recovery"
+            ) from recovery_error
+        raise
     transaction.update({"status": "failed-recovered", "phase": "restored-previous-controller",
                         "recovered_at_unix": int(time.time()), "runtime": report["runtime_marker"]})
     write_transaction(record_path, transaction)

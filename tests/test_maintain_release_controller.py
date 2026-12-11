@@ -177,6 +177,95 @@ class MaintenanceTests(unittest.TestCase):
         self.assertLess(calls.index(("stop", m.TIMER)), calls.index(("start", m.TIMER)))
         self.installed("old")
 
+    def test_interrupted_recovery_lock_conflict_does_not_stop_timer(self):
+        transaction = {
+            "schema": 1,
+            "status": "pending",
+            "phase": "prepared",
+            "previous": self.previous,
+            "candidate": self.candidate,
+            "runtime": self.previous,
+            "backup": ".modules-interrupted/modules-previous",
+            "timer_was_active": True,
+        }
+        record = self.root / "release-controller" / f"maintenance-{self.candidate}-locked.json"
+        record.write_text(json.dumps(transaction))
+        lock_path = self.root / ".release-coordinator.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                m.recover_interrupted(self.root, self.repo, self.units)
+        self.ctl.assert_not_called()
+        self.installed("old")
+
+    def test_interrupted_recovery_race_restores_timer_after_release_service_finishes(self):
+        transaction = {
+            "schema": 1,
+            "status": "pending",
+            "phase": "prepared",
+            "previous": self.previous,
+            "candidate": self.candidate,
+            "runtime": self.previous,
+            "backup": ".modules-interrupted/modules-previous",
+            "timer_was_active": True,
+        }
+        record = self.root / "release-controller" / f"maintenance-{self.candidate}-raced.json"
+        record.write_text(json.dumps(transaction))
+        active_states = iter(("inactive", "active", "active", "inactive"))
+        base_properties = self.properties
+
+        def raced_properties(unit, *names, timeout=15):
+            result = base_properties(unit, *names)
+            if unit == m.SERVICE and "ActiveState" in names:
+                result["ActiveState"] = next(active_states)
+            return result
+
+        with patch.object(m, "properties", side_effect=raced_properties), patch.object(m.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "service started while recovery stopped its timer"):
+                m.recover_interrupted(self.root, self.repo, self.units)
+        calls = [call.args for call in self.ctl.call_args_list]
+        self.assertLess(calls.index(("stop", m.TIMER)), calls.index(("start", m.TIMER)))
+        self.assertIn(("is-active", "--quiet", m.TIMER), calls)
+        self.assertNotIn(("start", m.SERVICE), calls)
+        self.installed("old")
+
+    def test_candidate_controller_race_keeps_timer_stopped_for_owner_recovery(self):
+        transaction = {
+            "schema": 1,
+            "status": "pending",
+            "phase": "exchanged",
+            "previous": self.previous,
+            "candidate": self.candidate,
+            "runtime": self.previous,
+            "backup": ".modules-interrupted/modules-previous",
+            "timer_was_active": True,
+        }
+        record = self.root / "release-controller" / f"maintenance-{self.candidate}-after-exchange.json"
+        record.write_text(json.dumps(transaction))
+        backup = self.root / "release-controller/.modules-interrupted/modules-previous"
+        backup.mkdir(parents=True)
+        for name in m.MODULES:
+            (self.bin / name).write_text("VALUE = 'new'\n")
+            (backup / name).write_text("VALUE = 'old'\n")
+        active_states = iter(("inactive", "active"))
+        base_properties = self.properties
+
+        def raced_properties(unit, *names, timeout=15):
+            result = base_properties(unit, *names)
+            if unit == m.SERVICE and "ActiveState" in names:
+                result["ActiveState"] = next(active_states)
+            return result
+
+        with patch.object(m, "properties", side_effect=raced_properties):
+            with self.assertRaisesRegex(RuntimeError, "release timer remains stopped.*owner recovery"):
+                m.recover_interrupted(self.root, self.repo, self.units)
+        self.assertTrue(m.module_directory_matches(self.bin, self.repo, self.candidate))
+        calls = [call.args for call in self.ctl.call_args_list]
+        self.assertIn(("stop", m.TIMER), calls)
+        self.assertNotIn(("start", m.TIMER), calls)
+
     def test_pending_transaction_keeps_runtime_untouched(self):
         (self.bin.parent / "state.json").write_text('{"status":"pending"}')
         with self.assertRaisesRegex(RuntimeError, "requires reconciliation"):

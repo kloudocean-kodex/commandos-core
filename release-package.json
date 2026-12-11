@@ -41,6 +41,7 @@
     "scripts/activate_release.py",
     "scripts/deploy_verify_rollback.py",
     "scripts/install_playwright_chromium.sh",
+    "scripts/import_release_artifact.py",
     "scripts/release_controller.py",
     "scripts/reconcile_release.py",
     "scripts/release_controller_attestation.py",
@@ -70,7 +71,9 @@
     "tests/test_reconcile_release.py",
     "tests/test_release_controller_attestation.py",
     "tests/test_maintain_release_controller.py",
-    "tests/test_release_package_contract.py"
+    "tests/test_release_package_contract.py",
+    "tests/test_release_artifact.py",
+    "tests/test_heartbeat_systemd.py"
   ],
   "smoke_imports": [
     "nexus_worker",

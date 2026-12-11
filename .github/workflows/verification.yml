@@ -3,7 +3,7 @@ on:
   push:
     branches: [main, 'phase2/**', 'phase3/**', 'phase4/**', 'cursor/**', 'codex/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'phase4/persistent-release']
   workflow_dispatch:
 permissions:
   contents: read

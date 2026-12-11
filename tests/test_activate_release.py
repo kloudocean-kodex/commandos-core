@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import activate_release as a
@@ -62,6 +63,38 @@ class ActivationTests(unittest.TestCase):
         (self.candidate / "manifest.json").write_text(json.dumps(dict(
             schema=2, commit=self.new, contract_sha256=hashlib.sha256(contract_raw).hexdigest(),
             tests="passed", installed_runtime_smoke="passed", activated=False, files=hashes)))
+        self._refresh_artifact()
+        self.attestation = patch.object(a, "verify_artifact_attestation").start()
+        self.addCleanup(patch.stopall)
+
+    def _refresh_artifact(self):
+        archive = self.candidate / a.ARTIFACT_ARCHIVE
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for path in self.candidate.rglob("*"):
+                if (path.is_file()
+                        and path.relative_to(self.candidate).as_posix() not in a.ARTIFACT_EVIDENCE_FILES):
+                    bundle.write(path, path.relative_to(self.candidate).as_posix())
+        bundle_bytes, root_bytes = b"fixture attestation bundle\n", b"fixture trusted root\n"
+        self.root_pin = patch.object(a, "ARTIFACT_TRUSTED_ROOT_SHA256",
+                                     hashlib.sha256(root_bytes).hexdigest())
+        self.root_pin.start()
+        self.addCleanup(self.root_pin.stop)
+        (self.candidate / a.ARTIFACT_BUNDLE).write_bytes(bundle_bytes)
+        (self.candidate / a.ARTIFACT_TRUSTED_ROOT).write_bytes(root_bytes)
+        proof = {
+            "schema": 1,
+            "repository": a.ARTIFACT_REPOSITORY,
+            "repository_id": a.ARTIFACT_REPOSITORY_ID,
+            "workflow": a.ARTIFACT_WORKFLOW,
+            "commit": self.new,
+            "architecture": "X64",
+            "subject": f"commandos-runtime-{self.new}-X64",
+            "artifact_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "attestation_bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
+            "trusted_root_sha256": hashlib.sha256(root_bytes).hexdigest(),
+            "verified_by_gh": "2.106.1",
+        }
+        (self.candidate / a.ARTIFACT_PROOF).write_text(json.dumps(proof))
 
     def test_success_preserves_old_runtime(self):
         with patch.object(a, "ctl"), patch.object(a, "probe"):
@@ -71,6 +104,23 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual((Path(result["backup"]) / "old.txt").read_text(), "known-good")
         for name in ("archive_inventory.py", "archive_ingest.py", "archive_transfer.py"):
             self.assertEqual((self.runtime / name).read_bytes(), (self.candidate / "runtime" / name).read_bytes())
+
+    def test_installed_runtime_readback_mismatch_rolls_back_before_probe(self):
+        actual_hashes = a.runtime_hashes
+
+        def corrupt_installed_runtime(runtime):
+            if Path(runtime) == self.runtime and (self.runtime / "installed-commit").read_text().strip() == self.new:
+                (self.runtime / "archive_ingest.py").write_bytes(b"corrupted after swap\n")
+            return actual_hashes(runtime)
+
+        with patch.object(a, "runtime_hashes", side_effect=corrupt_installed_runtime), \
+                patch.object(a, "ctl") as ctl, patch.object(a, "probe") as probe:
+            with self.assertRaisesRegex(RuntimeError, "Installed runtime bytes differ"):
+                a.activate(self.root, self.new)
+        probe.assert_not_called()
+        self.assertEqual((self.runtime / "installed-commit").read_text().strip(), self.old)
+        self.assertTrue((self.root / "runtime-backups" / (self.new + ".failed")).exists())
+        ctl.assert_called_with("start", a.TIMER)
 
     def test_archive_import_failure_does_not_stop_worker(self):
         bad = self.candidate / "scripts/archive_ingest.py"
@@ -83,6 +133,7 @@ class ActivationTests(unittest.TestCase):
         parsed["files"]["scripts/archive_ingest.py"] = hashlib.sha256(raw).hexdigest()
         parsed["files"]["runtime/archive_ingest.py"] = hashlib.sha256(raw).hexdigest()
         manifest.write_text(json.dumps(parsed))
+        self._refresh_artifact()
         with patch.object(a, "ctl") as ctl:
             with self.assertRaises(subprocess.CalledProcessError):
                 a.activate(self.root, self.new)
@@ -135,6 +186,13 @@ class ActivationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 a.activate(self.root, self.new)
             ctl.assert_not_called()
+
+    def test_unverified_artifact_rejected_before_service_changes(self):
+        self.attestation.side_effect = ValueError("untrusted attestation")
+        with patch.object(a, "ctl") as ctl:
+            with self.assertRaisesRegex(ValueError, "untrusted attestation"):
+                a.activate(self.root, self.new)
+        ctl.assert_not_called()
 
     def test_nonpinned_commit_rejected(self):
         with self.assertRaises(ValueError):

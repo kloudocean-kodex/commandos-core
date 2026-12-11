@@ -9,19 +9,254 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
+from platform import machine
 from stage_release import CONTRACT_PATH, validate_contract
 
 TIMER = "commandos-nexus.timer"
 SERVICE = "commandos-nexus.service"
 HEARTBEAT_UNITS = ("commandos-heartbeat.service", "commandos-heartbeat.timer")
 HEARTBEAT_SERVICE, HEARTBEAT_TIMER = HEARTBEAT_UNITS
+ARTIFACT_REPOSITORY = "kloudocean-kodex/commandos-core"
+ARTIFACT_REPOSITORY_ID = "1482647033"
+ARTIFACT_WORKFLOW = ARTIFACT_REPOSITORY + "/.github/workflows/verification.yml"
+ARTIFACT_TRUSTED_ROOT_SHA256 = "b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91"
+ARTIFACT_ARCHIVE = ".github-artifact.zip"
+ARTIFACT_BUNDLE = ".github-attestation.jsonl"
+ARTIFACT_TRUSTED_ROOT = ".github-trusted-root.jsonl"
+ARTIFACT_PROOF = ".github-verification.json"
+ARTIFACT_EVIDENCE_FILES = (ARTIFACT_ARCHIVE, ARTIFACT_BUNDLE, ARTIFACT_TRUSTED_ROOT, ARTIFACT_PROOF)
+ARTIFACT_ARCHITECTURES = ("X64", "ARM64")
+MIN_GH_VERSION = (2, 102, 0)
+MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_ARTIFACT_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+MAX_ARTIFACT_MEMBERS = 512
+MAX_ATTESTATION_BYTES = 16 * 1024 * 1024
 
 
 def ctl(*args):
     subprocess.run(["systemctl", "--user", *args], check=True, timeout=270)
+
+
+def host_architecture():
+    value = machine().lower()
+    if value in ("x86_64", "amd64", "x64"):
+        return "X64"
+    if value in ("aarch64", "arm64"):
+        return "ARM64"
+    raise ValueError("Unsupported release host architecture")
+
+
+def gh_cli_version():
+    result = subprocess.run(["gh", "--version"], check=True, capture_output=True,
+                            text=True, timeout=10)
+    match = re.search(r"\bgh version (\d+)\.(\d+)\.(\d+)\b", result.stdout)
+    if not match:
+        raise RuntimeError("Could not determine GitHub CLI version")
+    version = tuple(map(int, match.groups()))
+    if version < MIN_GH_VERSION:
+        raise RuntimeError("GitHub CLI v2.102.0 or newer is required for exact signer-workflow verification")
+    return ".".join(map(str, version))
+
+
+def _safe_artifact_name(value, *, directory=False):
+    if not isinstance(value, str) or "\\" in value or "\x00" in value or ":" in value:
+        raise ValueError("Unsafe artifact path")
+    if directory and value.endswith("/"):
+        value = value[:-1]
+    path = PurePosixPath(value)
+    if (not value or path.is_absolute() or str(path) != value
+            or any(part in ("", ".", "..") for part in path.parts)):
+        raise ValueError("Unsafe artifact path")
+    return value
+
+
+def artifact_archive_files(archive):
+    """Read a bounded, flat package archive without writing untrusted paths."""
+    archive = Path(archive)
+    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > MAX_ARTIFACT_BYTES:
+        raise ValueError("Invalid or oversized GitHub artifact archive")
+    files, directories = {}, set()
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            entries = bundle.infolist()
+            if not entries or len(entries) > MAX_ARTIFACT_MEMBERS:
+                raise ValueError("Invalid artifact member count")
+            expanded = 0
+            for info in entries:
+                is_directory = info.is_dir()
+                name = _safe_artifact_name(info.filename, directory=is_directory)
+                mode = stat.S_IFMT(info.external_attr >> 16)
+                if info.flag_bits & 1 or mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ValueError("Encrypted, linked, or special artifact member")
+                if is_directory:
+                    if name in files or name in directories:
+                        raise ValueError("Duplicate artifact path")
+                    directories.add(name)
+                    continue
+                if mode == stat.S_IFDIR or name in files or name in directories:
+                    raise ValueError("Duplicate or conflicting artifact path")
+                expanded += info.file_size
+                if info.file_size > MAX_ARTIFACT_UNCOMPRESSED_BYTES or expanded > MAX_ARTIFACT_UNCOMPRESSED_BYTES:
+                    raise ValueError("Artifact expands beyond the allowed size")
+                if info.file_size and info.compress_size == 0:
+                    raise ValueError("Invalid compressed artifact member")
+                files[name] = bundle.read(info)
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise ValueError("Unreadable GitHub artifact archive") from exc
+    if "manifest.json" not in files or "release-package.json" not in files:
+        raise ValueError("Artifact is missing its release manifest")
+    try:
+        manifest = json.loads(files["manifest.json"], object_pairs_hook=_unique_json_fields)
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+            raise ValueError("Invalid artifact file manifest")
+        listed = {_safe_artifact_name(name) for name in manifest["files"]}
+        if len(listed) != len(manifest["files"]) or set(files) != listed | {"manifest.json"}:
+            raise ValueError("Artifact contents do not exactly match the staged manifest")
+        contract = validate_contract(files[CONTRACT_PATH])
+        expected = {CONTRACT_PATH, *(name for group in ("runtime", "heartbeat_units", "support", "tests")
+                                     for name in contract[group])}
+        expected.update("runtime/" + PurePosixPath(name).name for name in contract["runtime"])
+        if listed != expected:
+            raise ValueError("Artifact manifest differs from the release package contract")
+        required_directories = {"/".join(PurePosixPath(name).parts[:index])
+                                for name in files for index in range(1, len(PurePosixPath(name).parts))}
+        if not directories <= required_directories:
+            raise ValueError("Artifact contains an unexpected directory")
+        return files
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError) as exc:
+        raise ValueError("Invalid GitHub artifact manifest") from exc
+
+
+def _unique_json_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def verify_artifact_attestation(archive, commit, architecture, *, bundle=None, trusted_root=None):
+    """Verify saved GitHub provenance offline against the exact source and signer."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or architecture not in ARTIFACT_ARCHITECTURES:
+        raise ValueError("Full source SHA and supported artifact architecture required")
+    cli_version = gh_cli_version()
+    archive = Path(archive)
+    if (archive.is_symlink() or not archive.is_file()
+            or archive.stat().st_size > MAX_ARTIFACT_BYTES):
+        raise ValueError("Verified GitHub artifact archive required")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    bundle = Path(bundle) if bundle is not None else archive.parent / ARTIFACT_BUNDLE
+    trusted_root = Path(trusted_root) if trusted_root is not None else archive.parent / ARTIFACT_TRUSTED_ROOT
+    for path in (bundle, trusted_root):
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size == 0
+                or path.stat().st_size > MAX_ATTESTATION_BYTES):
+            raise ValueError("Saved GitHub attestation bundle and trusted root are required")
+    trusted_root_digest = hashlib.sha256(trusted_root.read_bytes()).hexdigest()
+    if trusted_root_digest != ARTIFACT_TRUSTED_ROOT_SHA256:
+        raise ValueError("Saved GitHub trusted root differs from the independently pinned root")
+    result = subprocess.run(
+        ["gh", "attestation", "verify", str(archive), "--repo", ARTIFACT_REPOSITORY,
+         "--signer-workflow", ARTIFACT_WORKFLOW, "--source-digest", commit,
+         "--bundle", str(bundle), "--custom-trusted-root", str(trusted_root), "--format", "json"],
+        check=True, capture_output=True, text=True, timeout=180,
+    )
+    try:
+        attestations = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError("GitHub attestation verification returned invalid JSON") from exc
+    expected_name = f"commandos-runtime-{commit}-{architecture}"
+    for item in attestations if isinstance(attestations, list) else ():
+        verification = item.get("verificationResult") if isinstance(item, dict) else None
+        statement = verification.get("statement") if isinstance(verification, dict) else None
+        if not isinstance(statement, dict) or statement.get("predicateType") != "https://slsa.dev/provenance/v1":
+            continue
+        signature = verification.get("signature") if isinstance(verification, dict) else None
+        certificate = signature.get("certificate") if isinstance(signature, dict) else None
+        if (not isinstance(certificate, dict)
+                or str(certificate.get("sourceRepositoryIdentifier")) != ARTIFACT_REPOSITORY_ID):
+            continue
+        subjects = statement.get("subject")
+        if not isinstance(subjects, list) or len(subjects) != 1 or not isinstance(subjects[0], dict):
+            continue
+        subject = subjects[0]
+        digests = subject.get("digest")
+        if (subject.get("name") == expected_name and isinstance(digests, dict)
+                and digests.get("sha256") == digest):
+            return {"repository": ARTIFACT_REPOSITORY, "workflow": ARTIFACT_WORKFLOW,
+                    "commit": commit, "architecture": architecture, "sha256": digest,
+                    "repository_id": ARTIFACT_REPOSITORY_ID, "subject": expected_name,
+                    "gh_version": cli_version,
+                    "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                    "trusted_root_sha256": trusted_root_digest}
+    raise ValueError("Verified attestation did not bind the exact commit, architecture, and archive digest")
+
+
+def verify_extracted_artifact(candidate, archive, commit, architecture):
+    """Check staged bytes and retained evidence against the verified archive."""
+    candidate = Path(candidate)
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise ValueError("Invalid imported candidate directory")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or architecture not in ARTIFACT_ARCHITECTURES:
+        raise ValueError("Full source SHA and supported artifact architecture required")
+    archive = Path(archive)
+    if archive.resolve() != (candidate / ARTIFACT_ARCHIVE).resolve():
+        raise ValueError("Attested archive must be retained beside the imported candidate")
+    files = artifact_archive_files(archive)
+    found = set()
+    evidence = set()
+    for path in candidate.rglob("*"):
+        relative = path.relative_to(candidate).as_posix()
+        if path.is_symlink():
+            raise ValueError("Symlink in imported artifact")
+        if path.is_dir():
+            continue
+        if relative in ARTIFACT_EVIDENCE_FILES:
+            limit = MAX_ARTIFACT_BYTES if relative == ARTIFACT_ARCHIVE else MAX_ATTESTATION_BYTES
+            if not path.is_file() or path.stat().st_size == 0 or path.stat().st_size > limit:
+                raise ValueError("Invalid retained GitHub release evidence")
+            evidence.add(relative)
+            continue
+        if not path.is_file() or relative not in files:
+            raise ValueError("Unexpected imported artifact path")
+        if path.read_bytes() != files[relative]:
+            raise ValueError("Imported candidate differs from the attested archive: " + relative)
+        found.add(relative)
+    if found != set(files):
+        raise ValueError("Imported candidate is incomplete")
+    if evidence != set(ARTIFACT_EVIDENCE_FILES):
+        raise ValueError("Imported candidate is missing retained GitHub recovery evidence")
+    try:
+        proof = json.loads((candidate / ARTIFACT_PROOF).read_text(encoding="utf-8"),
+                           object_pairs_hook=_unique_json_fields)
+        manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"),
+                              object_pairs_hook=_unique_json_fields)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise ValueError("Invalid retained GitHub verification record") from exc
+    if not isinstance(proof, dict) or not isinstance(manifest, dict):
+        raise ValueError("Invalid retained GitHub verification record")
+    bundle = candidate / ARTIFACT_BUNDLE
+    trusted_root = candidate / ARTIFACT_TRUSTED_ROOT
+    archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    version_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(proof.get("verified_by_gh", "")))
+    if (proof.get("schema") != 1
+            or proof.get("repository") != ARTIFACT_REPOSITORY
+            or proof.get("repository_id") != ARTIFACT_REPOSITORY_ID
+            or proof.get("workflow") != ARTIFACT_WORKFLOW
+            or proof.get("commit") != commit or proof.get("commit") != manifest.get("commit")
+            or proof.get("architecture") != architecture
+            or proof.get("subject") != f"commandos-runtime-{commit}-{architecture}"
+            or proof.get("artifact_sha256") != archive_digest
+            or proof.get("attestation_bundle_sha256") != hashlib.sha256(bundle.read_bytes()).hexdigest()
+            or proof.get("trusted_root_sha256") != ARTIFACT_TRUSTED_ROOT_SHA256
+            or hashlib.sha256(trusted_root.read_bytes()).hexdigest() != ARTIFACT_TRUSTED_ROOT_SHA256
+            or not version_match or tuple(map(int, version_match.groups())) < MIN_GH_VERSION):
+        raise ValueError("Retained evidence does not bind the approved repository, subject, archive, and source")
 
 
 def validate(candidate, commit):
@@ -95,6 +330,13 @@ def runtime_hashes(runtime):
     return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
 
+def expected_runtime_hashes(manifest, commit):
+    expected = {PurePosixPath(name).name: digest for name, digest in manifest["files"].items()
+                if name.startswith("runtime/")}
+    expected["installed-commit"] = hashlib.sha256((commit + "\n").encode()).hexdigest()
+    return expected
+
+
 def stop_heartbeat(directory):
     files = heartbeat_files(directory)
     if HEARTBEAT_TIMER in files:
@@ -149,10 +391,13 @@ def activate(root, commit, *, verify_rollback=False):
     runtime = root / "runtime"
     candidate = root / "releases" / commit
     backups = root / "runtime-backups"
-    backups.mkdir(mode=0o700, exist_ok=True)
     with (root / ".activate.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         m = validate(candidate, commit)
+        artifact = candidate / ARTIFACT_ARCHIVE
+        architecture = host_architecture()
+        verify_artifact_attestation(artifact, commit, architecture)
+        verify_extracted_artifact(candidate, artifact, commit, architecture)
         contract = validate_contract((candidate / CONTRACT_PATH).read_bytes())
         if runtime.is_symlink() or not runtime.is_dir():
             raise ValueError("Existing runtime required")
@@ -174,6 +419,7 @@ def activate(root, commit, *, verify_rollback=False):
             ctl("is-enabled", "--quiet", HEARTBEAT_TIMER)
             ctl("is-active", "--quiet", HEARTBEAT_TIMER)
         ctl("is-active", TIMER)
+        backups.mkdir(mode=0o700, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".activation-", dir=root) as tmp:
             prepared = Path(tmp) / "runtime"
             prepared.mkdir(mode=0o700)
@@ -209,8 +455,12 @@ def activate(root, commit, *, verify_rollback=False):
                 stop()
                 runtime.rename(backup)
                 prepared.rename(runtime)
+                if runtime_hashes(runtime) != expected_runtime_hashes(m, commit):
+                    raise RuntimeError("Installed runtime bytes differ from the attested release")
                 probe(root)
                 sync_heartbeat(units, next_heartbeat, previous_heartbeat, enable=enable_heartbeat)
+                if heartbeat_files(units) != next_heartbeat:
+                    raise RuntimeError("Installed heartbeat units differ from the attested release")
                 ctl("start", TIMER)
 
             def restore(save):
