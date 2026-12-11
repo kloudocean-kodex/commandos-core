@@ -124,6 +124,18 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(len({row["task_id"] for row in results}), 1)
         self.assertTrue(all(row["attempt"] == 1 for row in results))
 
+    def test_concurrent_replay_uses_observation_time_for_completed_receipt(self):
+        grant = {key: self.body[key] for key in broker.SCOPE}
+        grant.update(expires_at=self.now + 120,
+                     evidence_sha256=hashlib.sha256(self.evidence.read_bytes()).hexdigest())
+        result_digest = self.body["result_sha256"]
+        with patch.object(ledger, "submit", return_value="completed-task"), \
+             patch.object(ledger, "completed_receipt",
+                          return_value=(result_digest, 1, self.now + 1)), \
+             patch.object(broker.time, "time", side_effect=(self.now, self.now + 1)):
+            result = broker.close_verified(None, grant, result_digest)
+        self.assertEqual(result, {"task_id": "completed-task", "status": "already_completed", "attempt": 1})
+
     def test_expired_grant_cannot_create_task_or_database(self):
         self.write(expires_at=self.now - 1)
         with self.assertRaisesRegex(ledger.TaskConflict, "grant expired"):

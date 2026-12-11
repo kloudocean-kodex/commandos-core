@@ -95,7 +95,8 @@ def close_verified(db, grant, result):
                             input_sha256=grant["input_sha256"], now=now, deadline=grant["expires_at"])
     receipt = ledger.completed_receipt(db, **identity, task_id=task_id)
     if receipt:
-        if now < receipt[2] or not hmac.compare_digest(receipt[0], result):
+        observed_at = int(time.time())
+        if observed_at < receipt[2] or not hmac.compare_digest(receipt[0], result):
             raise ledger.TaskConflict("Native handoff receipt mismatch")
         return {"task_id": task_id, "status": "already_completed", "attempt": receipt[1]}
 
