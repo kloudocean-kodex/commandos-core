@@ -127,14 +127,14 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
                     self.archive, COMMIT, ARCH, bundle=self.bundle, trusted_root=self.trusted_root)
         run.assert_not_called()
 
-    @unittest.skipUnless(sys.platform == "linux", "GitHub attestation bundle filenames are Linux paths")
     def test_native_offline_material_collection_uses_gh_bundle_and_trusted_root(self):
         calls = []
 
         def gh_run(command, **kwargs):
             calls.append((command, kwargs))
             if command[1:3] == ["attestation", "download"]:
-                output = Path(kwargs["cwd"]) / f"sha256:{self.digest}.jsonl"
+                filename = f"sha256-{self.digest}.jsonl" if os.name == "nt" else f"sha256:{self.digest}.jsonl"
+                output = Path(kwargs["cwd"]) / filename
                 output.write_bytes(b"native bundle\n")
                 return SimpleNamespace(stdout="Wrote attestations\n")
             if command == ["gh", "attestation", "trusted-root"]:

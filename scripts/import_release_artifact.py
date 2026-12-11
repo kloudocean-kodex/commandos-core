@@ -52,7 +52,8 @@ def download_attestation_material(archive):
             ["gh", "attestation", "download", str(archive), "--repo", ARTIFACT_REPOSITORY],
             check=True, capture_output=True, text=True, timeout=180, cwd=temporary,
         )
-        bundle = Path(temporary) / f"sha256:{digest}.jsonl"
+        bundle_name = f"sha256-{digest}.jsonl" if os.name == "nt" else f"sha256:{digest}.jsonl"
+        bundle = Path(temporary) / bundle_name
         if (bundle.is_symlink() or not bundle.is_file() or bundle.stat().st_size == 0
                 or bundle.stat().st_size > MAX_ATTESTATION_BYTES):
             raise ValueError("GitHub did not return a bounded attestation bundle for this artifact")
