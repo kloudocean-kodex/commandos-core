@@ -82,14 +82,18 @@ class ActivationTests(unittest.TestCase):
         (self.candidate / a.ARTIFACT_BUNDLE).write_bytes(bundle_bytes)
         (self.candidate / a.ARTIFACT_TRUSTED_ROOT).write_bytes(root_bytes)
         architecture = a.host_architecture()
+        run_id, run_attempt = 12345, 1
         proof = {
-            "schema": 1,
+            "schema": 2,
             "repository": a.ARTIFACT_REPOSITORY,
             "repository_id": a.ARTIFACT_REPOSITORY_ID,
             "workflow": a.ARTIFACT_WORKFLOW,
+            "source_ref": a.ARTIFACT_SOURCE_REF,
             "commit": self.new,
             "architecture": architecture,
-            "subject": f"commandos-runtime-{self.new}-{architecture}",
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "subject": a.artifact_subject_name(self.new, architecture, run_id, run_attempt),
             "artifact_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
             "attestation_bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
             "trusted_root_sha256": hashlib.sha256(root_bytes).hexdigest(),
