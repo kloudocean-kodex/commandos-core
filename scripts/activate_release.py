@@ -24,6 +24,7 @@ HEARTBEAT_SERVICE, HEARTBEAT_TIMER = HEARTBEAT_UNITS
 ARTIFACT_REPOSITORY = "kloudocean-kodex/commandos-core"
 ARTIFACT_REPOSITORY_ID = "1482647033"
 ARTIFACT_WORKFLOW = ARTIFACT_REPOSITORY + "/.github/workflows/verification.yml"
+ARTIFACT_SOURCE_REF = "refs/heads/phase4/persistent-release"
 ARTIFACT_TRUSTED_ROOT_SHA256 = "b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91"
 ARTIFACT_ARCHIVE = ".github-artifact.zip"
 ARTIFACT_BUNDLE = ".github-attestation.jsonl"
@@ -61,6 +62,15 @@ def gh_cli_version():
     if version < MIN_GH_VERSION:
         raise RuntimeError("GitHub CLI v2.102.0 or newer is required for exact signer-workflow verification")
     return ".".join(map(str, version))
+
+
+def artifact_subject_name(commit, architecture, run_id, run_attempt):
+    if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or architecture not in ARTIFACT_ARCHITECTURES
+            or type(run_id) is not int or run_id < 1
+            or type(run_attempt) is not int or run_attempt < 1):
+        raise ValueError("Exact commit, architecture, run ID and attempt required")
+    return f"commandos-runtime-{commit}-{architecture}-run-{run_id}-attempt-{run_attempt}"
 
 
 def _safe_artifact_name(value, *, directory=False):
@@ -141,10 +151,10 @@ def _unique_json_fields(pairs):
     return result
 
 
-def verify_artifact_attestation(archive, commit, architecture, *, bundle=None, trusted_root=None):
+def verify_artifact_attestation(archive, commit, architecture, *, run_id, run_attempt,
+                                bundle=None, trusted_root=None):
     """Verify saved GitHub provenance offline against the exact source and signer."""
-    if not re.fullmatch(r"[0-9a-f]{40}", commit) or architecture not in ARTIFACT_ARCHITECTURES:
-        raise ValueError("Full source SHA and supported artifact architecture required")
+    expected_name = artifact_subject_name(commit, architecture, run_id, run_attempt)
     cli_version = gh_cli_version()
     archive = Path(archive)
     if (archive.is_symlink() or not archive.is_file()
@@ -163,6 +173,7 @@ def verify_artifact_attestation(archive, commit, architecture, *, bundle=None, t
     result = subprocess.run(
         ["gh", "attestation", "verify", str(archive), "--repo", ARTIFACT_REPOSITORY,
          "--signer-workflow", ARTIFACT_WORKFLOW, "--source-digest", commit,
+         "--source-ref", ARTIFACT_SOURCE_REF,
          "--bundle", str(bundle), "--custom-trusted-root", str(trusted_root), "--format", "json"],
         check=True, capture_output=True, text=True, timeout=180,
     )
@@ -170,7 +181,6 @@ def verify_artifact_attestation(archive, commit, architecture, *, bundle=None, t
         attestations = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise ValueError("GitHub attestation verification returned invalid JSON") from exc
-    expected_name = f"commandos-runtime-{commit}-{architecture}"
     for item in attestations if isinstance(attestations, list) else ():
         verification = item.get("verificationResult") if isinstance(item, dict) else None
         statement = verification.get("statement") if isinstance(verification, dict) else None
@@ -190,6 +200,7 @@ def verify_artifact_attestation(archive, commit, architecture, *, bundle=None, t
                 and digests.get("sha256") == digest):
             return {"repository": ARTIFACT_REPOSITORY, "workflow": ARTIFACT_WORKFLOW,
                     "commit": commit, "architecture": architecture, "sha256": digest,
+                    "source_ref": ARTIFACT_SOURCE_REF, "run_id": run_id, "run_attempt": run_attempt,
                     "repository_id": ARTIFACT_REPOSITORY_ID, "subject": expected_name,
                     "gh_version": cli_version,
                     "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
@@ -243,14 +254,17 @@ def verify_extracted_artifact(candidate, archive, commit, architecture):
     bundle = candidate / ARTIFACT_BUNDLE
     trusted_root = candidate / ARTIFACT_TRUSTED_ROOT
     archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    run_id, run_attempt = proof.get("run_id"), proof.get("run_attempt")
+    expected_name = artifact_subject_name(commit, architecture, run_id, run_attempt)
     version_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(proof.get("verified_by_gh", "")))
-    if (proof.get("schema") != 1
+    if (proof.get("schema") != 2
             or proof.get("repository") != ARTIFACT_REPOSITORY
             or proof.get("repository_id") != ARTIFACT_REPOSITORY_ID
             or proof.get("workflow") != ARTIFACT_WORKFLOW
+            or proof.get("source_ref") != ARTIFACT_SOURCE_REF
             or proof.get("commit") != commit or proof.get("commit") != manifest.get("commit")
             or proof.get("architecture") != architecture
-            or proof.get("subject") != f"commandos-runtime-{commit}-{architecture}"
+            or proof.get("subject") != expected_name
             or proof.get("artifact_sha256") != archive_digest
             or proof.get("attestation_bundle_sha256") != hashlib.sha256(bundle.read_bytes()).hexdigest()
             or proof.get("trusted_root_sha256") != ARTIFACT_TRUSTED_ROOT_SHA256
@@ -396,8 +410,13 @@ def activate(root, commit, *, verify_rollback=False):
         m = validate(candidate, commit)
         artifact = candidate / ARTIFACT_ARCHIVE
         architecture = host_architecture()
-        verify_artifact_attestation(artifact, commit, architecture)
         verify_extracted_artifact(candidate, artifact, commit, architecture)
+        proof = json.loads((candidate / ARTIFACT_PROOF).read_text(encoding="utf-8"),
+                           object_pairs_hook=_unique_json_fields)
+        if not isinstance(proof, dict):
+            raise ValueError("Invalid retained GitHub verification record")
+        verify_artifact_attestation(artifact, commit, architecture,
+                                    run_id=proof.get("run_id"), run_attempt=proof.get("run_attempt"))
         contract = validate_contract((candidate / CONTRACT_PATH).read_bytes())
         if runtime.is_symlink() or not runtime.is_dir():
             raise ValueError("Existing runtime required")

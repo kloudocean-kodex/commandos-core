@@ -2,6 +2,7 @@ import copy
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_evidence as e
 
@@ -23,7 +24,22 @@ class EvidenceTests(unittest.TestCase):
                                                  for s in sorted(required_steps)])
 
     def test_positive_not_authorization(self):
-        self.assertFalse(e.verify(self.sha, 8, self.run, self.jobs)["deployment_authorized"])
+        result = e.verify(self.sha, 8, self.run, self.jobs)
+        self.assertFalse(result["deployment_authorized"])
+        self.assertEqual(result["run_attempt"], 1)
+
+    def test_requested_attempt_is_bound_to_run_and_jobs(self):
+        self.assertEqual(e.verify(self.sha, 8, self.run, self.jobs,
+                                  expected_attempt=1)["run_attempt"], 1)
+        with self.assertRaises(ValueError):
+            e.verify(self.sha, 8, self.run, self.jobs, expected_attempt=2)
+
+    def test_exact_attempt_endpoint_is_used(self):
+        with patch.object(e, "fetch", side_effect=(self.run, self.jobs)) as fetch:
+            result = e.verify_run(self.sha, 8, 1)
+        self.assertEqual(result["run_attempt"], 1)
+        self.assertEqual(fetch.call_args_list[0].args[0], "/actions/runs/8/attempts/1")
+        self.assertEqual(fetch.call_args_list[1].args[0], "/actions/runs/8/attempts/1/jobs?per_page=100")
     def test_wrong_run_fields(self):
         for key, value in [("head_sha", "b"*40), ("workflow_id", 1), ("event", "pull_request"),
                            ("head_branch", "other"), ("conclusion", "failure"), ("run_attempt", 0),

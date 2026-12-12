@@ -18,11 +18,13 @@ PACKAGE_STEPS = {CHECKOUT_STEP, "Stage and test exact CI commit",
                  "Retain immutable tested runtime package", "Attest exact uploaded package digest"}
 
 
-def verify(target, run_id, run, jobs):
+def verify(target, run_id, run, jobs, *, expected_attempt=None):
     if not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{40}", target):
         raise ValueError("full revision required")
     if type(run_id) is not int or run_id <= 0:
         raise ValueError("positive run ID required")
+    if expected_attempt is not None and (type(expected_attempt) is not int or expected_attempt < 1):
+        raise ValueError("positive expected run attempt required")
     expected = {"id": run_id, "head_sha": target, "workflow_id": WORKFLOW_ID,
                 "path": ".github/workflows/verification.yml", "event": "push",
                 "head_branch": BRANCH, "status": "completed", "conclusion": "success"}
@@ -33,7 +35,8 @@ def verify(target, run_id, run, jobs):
             run.get("actor", {}).get("id") != OWNER_ID):
         raise ValueError("repository or actor mismatch")
     attempt = run.get("run_attempt")
-    if type(attempt) is not int or attempt < 1:
+    if (type(attempt) is not int or attempt < 1 or
+            (expected_attempt is not None and attempt != expected_attempt)):
         raise ValueError("invalid attempt")
     if not isinstance(jobs, dict):
         raise ValueError("matrix mismatch")
@@ -60,7 +63,7 @@ def verify(target, run_id, run, jobs):
             matches = [s for s in steps if isinstance(s, dict) and s.get("name") == name]
             if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success":
                 raise ValueError("required step not successful")
-    return {"revision": target, "run_id": run_id, "attempt": attempt,
+    return {"revision": target, "run_id": run_id, "run_attempt": attempt,
             "status": "ci-evidence-verified", "deployment_authorized": False}
 
 
@@ -81,19 +84,30 @@ def fetch(path):
     return json.loads(raw)
 
 
+def verify_run(target, run_id, run_attempt=None):
+    if type(run_id) is not int or run_id <= 0:
+        raise ValueError("positive run ID required")
+    if run_attempt is not None and (type(run_attempt) is not int or run_attempt < 1):
+        raise ValueError("positive run attempt required")
+    run_path = (f"/actions/runs/{run_id}" if run_attempt is None else
+                f"/actions/runs/{run_id}/attempts/{run_attempt}")
+    run = fetch(run_path)
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt < 1 or (run_attempt is not None and attempt != run_attempt):
+        raise ValueError("run attempt mismatch")
+    jobs = fetch(f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    return verify(target, run_id, run, jobs, expected_attempt=attempt)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("revision")
     p.add_argument("run_id", type=int)
+    p.add_argument("run_attempt", type=int, nargs="?", help="Optional exact run attempt; defaults to the latest")
     a = p.parse_args()
     if a.run_id <= 0:
         p.error("positive run ID required")
-    run = fetch(f"/actions/runs/{a.run_id}")
-    attempt = run.get("run_attempt")
-    if type(attempt) is not int or attempt < 1:
-        raise ValueError("invalid attempt")
-    jobs = fetch(f"/actions/runs/{a.run_id}/attempts/{attempt}/jobs?per_page=100")
-    print(json.dumps(verify(a.revision, a.run_id, run, jobs), sort_keys=True))
+    print(json.dumps(verify_run(a.revision, a.run_id, a.run_attempt), sort_keys=True))
 
 
 if __name__ == "__main__":

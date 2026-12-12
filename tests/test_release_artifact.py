@@ -19,6 +19,8 @@ import stage_release
 
 COMMIT = "b" * 40
 ARCH = "X64"
+RUN_ID = 8
+RUN_ATTEMPT = 1
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "verification.yml"
 
 
@@ -43,7 +45,8 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         return SimpleNamespace(stdout=json.dumps([{
             "verificationResult": {"statement": {
                 "predicateType": "https://slsa.dev/provenance/v1",
-                "subject": [{"name": name or f"commandos-runtime-{COMMIT}-{ARCH}",
+                "subject": [{"name": name or activation.artifact_subject_name(
+                                COMMIT, ARCH, RUN_ID, RUN_ATTEMPT),
                              "digest": {"sha256": digest or self.digest}}],
             }, "signature": {"certificate": {
                 "sourceRepositoryIdentifier": int(activation.ARTIFACT_REPOSITORY_ID),
@@ -57,7 +60,8 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         with patch.object(activation.subprocess, "run",
                           side_effect=(self.current_gh(), self.gh_result())) as run:
             result = activation.verify_artifact_attestation(
-                self.archive, COMMIT, ARCH, bundle=self.bundle, trusted_root=self.trusted_root)
+                self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                bundle=self.bundle, trusted_root=self.trusted_root)
         args = run.call_args_list[1].args[0]
         self.assertEqual(result["sha256"], self.digest)
         self.assertEqual(result["architecture"], ARCH)
@@ -72,7 +76,8 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         self.assertIn(str(self.bundle), args)
         self.assertIn("--custom-trusted-root", args)
         self.assertIn(str(self.trusted_root), args)
-        self.assertNotIn("--source-ref", args)
+        self.assertIn("--source-ref", args)
+        self.assertIn(activation.ARTIFACT_SOURCE_REF, args)
         self.assertEqual(result["repository_id"], activation.ARTIFACT_REPOSITORY_ID)
 
     def test_expected_runtime_readback_binds_manifest_bytes_and_commit_marker(self):
@@ -92,21 +97,33 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
             self.skipTest("flattened package intentionally excludes the source workflow")
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("os: [ubuntu-24.04, ubuntu-24.04-arm]", workflow)
-        self.assertIn("commandos-runtime-${{ github.sha }}-${{ runner.arch }}", workflow)
+        self.assertIn("commandos-runtime-${{ github.sha }}-${{ runner.arch }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}", workflow)
 
     def test_wrong_architecture_subject_rejected(self):
         with patch.object(activation.subprocess, "run", side_effect=(
             self.current_gh(), self.gh_result(name=f"commandos-runtime-{COMMIT}-ARM64"))):
             with self.assertRaisesRegex(ValueError, "did not bind"):
                 activation.verify_artifact_attestation(
-                    self.archive, COMMIT, ARCH, bundle=self.bundle, trusted_root=self.trusted_root)
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                    bundle=self.bundle, trusted_root=self.trusted_root)
+
+    def test_previous_attempt_subject_rejected(self):
+        previous_attempt = RUN_ATTEMPT + 1
+        with patch.object(activation.subprocess, "run", side_effect=(
+            self.current_gh(), self.gh_result(name=activation.artifact_subject_name(
+                COMMIT, ARCH, RUN_ID, previous_attempt)))):
+            with self.assertRaisesRegex(ValueError, "did not bind"):
+                activation.verify_artifact_attestation(
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                    bundle=self.bundle, trusted_root=self.trusted_root)
 
     def test_wrong_archive_digest_rejected(self):
         with patch.object(activation.subprocess, "run",
                           side_effect=(self.current_gh(), self.gh_result(digest="0" * 64))):
             with self.assertRaisesRegex(ValueError, "did not bind"):
                 activation.verify_artifact_attestation(
-                    self.archive, COMMIT, ARCH, bundle=self.bundle, trusted_root=self.trusted_root)
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                    bundle=self.bundle, trusted_root=self.trusted_root)
 
     def test_wrong_repository_identifier_rejected(self):
         result = self.gh_result()
@@ -116,7 +133,8 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         with patch.object(activation.subprocess, "run", side_effect=(self.current_gh(), result)):
             with self.assertRaisesRegex(ValueError, "did not bind"):
                 activation.verify_artifact_attestation(
-                    self.archive, COMMIT, ARCH, bundle=self.bundle, trusted_root=self.trusted_root)
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                    bundle=self.bundle, trusted_root=self.trusted_root)
 
     def test_unpinned_trusted_root_rejected_before_signature_verification(self):
         self.trusted_root.write_bytes(b"attacker-controlled root\n")
@@ -124,7 +142,8 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
                 patch.object(activation.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "independently pinned root"):
                 activation.verify_artifact_attestation(
-                    self.archive, COMMIT, ARCH, bundle=self.bundle, trusted_root=self.trusted_root)
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                    bundle=self.bundle, trusted_root=self.trusted_root)
         run.assert_not_called()
 
     def test_native_offline_material_collection_uses_gh_bundle_and_trusted_root(self):
@@ -150,19 +169,49 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         self.assertEqual(calls[0][0][-1], activation.ARTIFACT_REPOSITORY)
         self.assertEqual(calls[1][0], ["gh", "attestation", "trusted-root"])
 
+    def test_artifact_id_metadata_binds_the_release_run_sha_branch_and_attempt_name(self):
+        artifact = {
+            "id": 44,
+            "name": activation.artifact_subject_name(COMMIT, ARCH, RUN_ID, RUN_ATTEMPT),
+            "expired": False,
+            "workflow_run": {
+                "id": RUN_ID,
+                "head_sha": COMMIT,
+                "head_branch": "phase4/persistent-release",
+            },
+        }
+        api = SimpleNamespace(fetch=lambda path: artifact)
+        with patch.object(importer, "_release_evidence_module", return_value=api):
+            self.assertEqual(importer.verify_artifact_metadata(
+                Path("."), "44", COMMIT, ARCH, RUN_ID, RUN_ATTEMPT), artifact)
+
+        for field, value in (("name", activation.artifact_subject_name(COMMIT, ARCH, RUN_ID, RUN_ATTEMPT + 1)),
+                             ("workflow_run", {"id": 99, "head_sha": COMMIT,
+                                               "head_branch": "phase4/persistent-release"}),
+                             ("expired", True)):
+            bad = dict(artifact, **{field: value})
+            with patch.object(importer, "_release_evidence_module",
+                              return_value=SimpleNamespace(fetch=lambda path, row=bad: row)):
+                with self.assertRaisesRegex(ValueError, "exact release CI attempt"):
+                    importer.verify_artifact_metadata(Path("."), "44", COMMIT, ARCH,
+                                                      RUN_ID, RUN_ATTEMPT)
+
     def test_invalid_commit_and_architecture_rejected_before_gh(self):
         with patch.object(activation.subprocess, "run") as run:
             with self.assertRaises(ValueError):
-                activation.verify_artifact_attestation(self.archive, "main", ARCH)
+                activation.verify_artifact_attestation(
+                    self.archive, "main", ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
             with self.assertRaises(ValueError):
-                activation.verify_artifact_attestation(self.archive, COMMIT, "x86_64")
+                activation.verify_artifact_attestation(
+                    self.archive, COMMIT, "x86_64", run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
         run.assert_not_called()
 
     def test_vulnerable_github_cli_version_rejected_before_verification(self):
         with patch.object(activation.subprocess, "run",
                           return_value=SimpleNamespace(stdout="gh version 2.101.0 (2026-09-01)\n")) as run:
             with self.assertRaisesRegex(RuntimeError, "v2.102.0 or newer"):
-                activation.verify_artifact_attestation(self.archive, COMMIT, ARCH)
+                activation.verify_artifact_attestation(
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
         run.assert_called_once()
 
     def test_archive_path_traversal_rejected_without_extraction(self):
@@ -224,10 +273,13 @@ class ArtifactImportTests(unittest.TestCase):
             "repository": activation.ARTIFACT_REPOSITORY,
             "repository_id": activation.ARTIFACT_REPOSITORY_ID,
             "workflow": activation.ARTIFACT_WORKFLOW,
+            "source_ref": activation.ARTIFACT_SOURCE_REF,
             "commit": cls.commit,
             "architecture": ARCH,
+            "run_id": RUN_ID,
+            "run_attempt": RUN_ATTEMPT,
             "sha256": hashlib.sha256(cls.archive.read_bytes()).hexdigest(),
-            "subject": f"commandos-runtime-{cls.commit}-{ARCH}",
+            "subject": activation.artifact_subject_name(cls.commit, ARCH, RUN_ID, RUN_ATTEMPT),
             "gh_version": "2.106.1",
             "bundle_sha256": hashlib.sha256(cls.bundle_bytes).hexdigest(),
             "trusted_root_sha256": hashlib.sha256(cls.trusted_root_bytes).hexdigest(),
@@ -257,6 +309,10 @@ class ArtifactImportTests(unittest.TestCase):
             return_value=(self.__class__.bundle_bytes, self.__class__.trusted_root_bytes)).start()
         self.attestation = patch.object(importer, "verify_artifact_attestation",
                                         return_value=self.proof).start()
+        self.ci_evidence = patch.object(importer, "verify_release_run", return_value={
+            "revision": self.commit, "run_id": RUN_ID, "run_attempt": RUN_ATTEMPT,
+            "status": "ci-evidence-verified", "deployment_authorized": False,
+        }).start()
         self.addCleanup(patch.stopall)
 
     @staticmethod
@@ -264,12 +320,15 @@ class ArtifactImportTests(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(ArtifactImportTests.repo), *args]).decode().strip()
 
     def test_import_is_atomic_non_overwriting_and_retains_original_archive(self):
-        result = importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH)
+        result = importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH,
+                                          run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
         candidate = self.releases / self.commit
         self.assertEqual(result["artifact_sha256"], self.proof["sha256"])
         self.assertEqual(result["gh_version"], "2.106.1")
         self.assertEqual(result["repository_id"], activation.ARTIFACT_REPOSITORY_ID)
         self.assertEqual(result["attestation_bundle_sha256"], self.proof["bundle_sha256"])
+        self.assertEqual(result["run_id"], RUN_ID)
+        self.assertEqual(result["run_attempt"], RUN_ATTEMPT)
         self.assertTrue((candidate / activation.ARTIFACT_ARCHIVE).is_file())
         self.assertEqual((candidate / activation.ARTIFACT_BUNDLE).read_bytes(), self.__class__.bundle_bytes)
         self.assertEqual((candidate / activation.ARTIFACT_TRUSTED_ROOT).read_bytes(),
@@ -283,19 +342,22 @@ class ArtifactImportTests(unittest.TestCase):
             activation.verify_extracted_artifact(candidate, candidate / activation.ARTIFACT_ARCHIVE,
                                                  self.commit, ARCH)
         with self.assertRaises(FileExistsError):
-            importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH)
+            importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH,
+                                     run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
 
     def test_untrusted_artifact_is_not_imported(self):
         self.attestation.side_effect = ValueError("untrusted")
         with self.assertRaisesRegex(ValueError, "untrusted"):
-            importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH)
+            importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH,
+                                     run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
         self.assertFalse((self.releases / self.commit).exists())
 
     def test_changed_archive_bytes_fail_manifest_validation_before_import(self):
         with zipfile.ZipFile(self.archive, "a") as bundle:
             bundle.writestr("extra.txt", "unlisted")
         with self.assertRaisesRegex(ValueError, "exactly match"):
-            importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH)
+            importer.import_artifact(self.repo, self.archive, self.releases, self.commit, ARCH,
+                                     run_id=RUN_ID, run_attempt=RUN_ATTEMPT)
         self.assertFalse((self.releases / self.commit).exists())
 
 
