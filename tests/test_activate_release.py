@@ -89,6 +89,7 @@ class ActivationTests(unittest.TestCase):
             "repository_id": a.ARTIFACT_REPOSITORY_ID,
             "workflow": a.ARTIFACT_WORKFLOW,
             "source_ref": a.ARTIFACT_SOURCE_REF,
+            "invocation_id": f"https://github.com/{a.ARTIFACT_REPOSITORY}/actions/runs/{run_id}/attempts/{run_attempt}",
             "commit": self.new,
             "architecture": architecture,
             "run_id": run_id,

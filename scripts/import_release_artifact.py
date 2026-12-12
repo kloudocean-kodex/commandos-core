@@ -192,6 +192,7 @@ def import_artifact(repo, archive, releases, commit, architecture, *, run_id, ru
                 "repository_id": proof["repository_id"],
                 "workflow": proof["workflow"],
                 "source_ref": proof["source_ref"],
+                "invocation_id": proof["invocation_id"],
                 "commit": proof["commit"],
                 "architecture": proof["architecture"],
                 "run_id": proof["run_id"],
@@ -221,6 +222,7 @@ def import_artifact(repo, archive, releases, commit, architecture, *, run_id, ru
                     os.close(descriptor)
     return {"candidate": str(target), "commit": commit, "architecture": architecture,
             "run_id": run_id, "run_attempt": run_attempt, "artifact_id": artifact_id,
+            "invocation_id": proof["invocation_id"],
             "artifact_sha256": proof["sha256"], "subject": proof["subject"],
             "gh_version": proof["gh_version"], "repository_id": proof["repository_id"],
             "attestation_bundle_sha256": proof["bundle_sha256"],

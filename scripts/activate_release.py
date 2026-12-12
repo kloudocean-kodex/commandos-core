@@ -155,6 +155,8 @@ def verify_artifact_attestation(archive, commit, architecture, *, run_id, run_at
                                 bundle=None, trusted_root=None):
     """Verify saved GitHub provenance offline against the exact source and signer."""
     expected_name = artifact_subject_name(commit, architecture, run_id, run_attempt)
+    expected_invocation = (
+        f"https://github.com/{ARTIFACT_REPOSITORY}/actions/runs/{run_id}/attempts/{run_attempt}")
     cli_version = gh_cli_version()
     archive = Path(archive)
     if (archive.is_symlink() or not archive.is_file()
@@ -186,6 +188,11 @@ def verify_artifact_attestation(archive, commit, architecture, *, run_id, run_at
         statement = verification.get("statement") if isinstance(verification, dict) else None
         if not isinstance(statement, dict) or statement.get("predicateType") != "https://slsa.dev/provenance/v1":
             continue
+        predicate = statement.get("predicate")
+        run_details = predicate.get("runDetails") if isinstance(predicate, dict) else None
+        metadata = run_details.get("metadata") if isinstance(run_details, dict) else None
+        if not isinstance(metadata, dict) or metadata.get("invocationId") != expected_invocation:
+            continue
         signature = verification.get("signature") if isinstance(verification, dict) else None
         certificate = signature.get("certificate") if isinstance(signature, dict) else None
         if (not isinstance(certificate, dict)
@@ -201,6 +208,7 @@ def verify_artifact_attestation(archive, commit, architecture, *, run_id, run_at
             return {"repository": ARTIFACT_REPOSITORY, "workflow": ARTIFACT_WORKFLOW,
                     "commit": commit, "architecture": architecture, "sha256": digest,
                     "source_ref": ARTIFACT_SOURCE_REF, "run_id": run_id, "run_attempt": run_attempt,
+                    "invocation_id": expected_invocation,
                     "repository_id": ARTIFACT_REPOSITORY_ID, "subject": expected_name,
                     "gh_version": cli_version,
                     "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
@@ -256,12 +264,15 @@ def verify_extracted_artifact(candidate, archive, commit, architecture):
     archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     run_id, run_attempt = proof.get("run_id"), proof.get("run_attempt")
     expected_name = artifact_subject_name(commit, architecture, run_id, run_attempt)
+    expected_invocation = (
+        f"https://github.com/{ARTIFACT_REPOSITORY}/actions/runs/{run_id}/attempts/{run_attempt}")
     version_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(proof.get("verified_by_gh", "")))
     if (proof.get("schema") != 2
             or proof.get("repository") != ARTIFACT_REPOSITORY
             or proof.get("repository_id") != ARTIFACT_REPOSITORY_ID
             or proof.get("workflow") != ARTIFACT_WORKFLOW
             or proof.get("source_ref") != ARTIFACT_SOURCE_REF
+            or proof.get("invocation_id") != expected_invocation
             or proof.get("commit") != commit or proof.get("commit") != manifest.get("commit")
             or proof.get("architecture") != architecture
             or proof.get("subject") != expected_name

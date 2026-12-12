@@ -41,10 +41,13 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         self.root_pin.start()
         self.addCleanup(self.root_pin.stop)
 
-    def gh_result(self, *, name=None, digest=None):
+    def gh_result(self, *, name=None, digest=None, invocation_id=None):
         return SimpleNamespace(stdout=json.dumps([{
             "verificationResult": {"statement": {
                 "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {"runDetails": {"metadata": {"invocationId": invocation_id or (
+                    f"https://github.com/{activation.ARTIFACT_REPOSITORY}/actions/runs/"
+                    f"{RUN_ID}/attempts/{RUN_ATTEMPT}")}}},
                 "subject": [{"name": name or activation.artifact_subject_name(
                                 COMMIT, ARCH, RUN_ID, RUN_ATTEMPT),
                              "digest": {"sha256": digest or self.digest}}],
@@ -79,6 +82,8 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         self.assertIn("--source-ref", args)
         self.assertIn(activation.ARTIFACT_SOURCE_REF, args)
         self.assertEqual(result["repository_id"], activation.ARTIFACT_REPOSITORY_ID)
+        self.assertEqual(result["invocation_id"],
+                         f"https://github.com/{activation.ARTIFACT_REPOSITORY}/actions/runs/{RUN_ID}/attempts/{RUN_ATTEMPT}")
 
     def test_expected_runtime_readback_binds_manifest_bytes_and_commit_marker(self):
         manifest = {"files": {
@@ -112,6 +117,17 @@ class GitHubArtifactVerificationTests(unittest.TestCase):
         with patch.object(activation.subprocess, "run", side_effect=(
             self.current_gh(), self.gh_result(name=activation.artifact_subject_name(
                 COMMIT, ARCH, RUN_ID, previous_attempt)))):
+            with self.assertRaisesRegex(ValueError, "did not bind"):
+                activation.verify_artifact_attestation(
+                    self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
+                    bundle=self.bundle, trusted_root=self.trusted_root)
+
+    def test_previous_attempt_invocation_id_rejected(self):
+        previous_invocation = (
+            f"https://github.com/{activation.ARTIFACT_REPOSITORY}/actions/runs/"
+            f"{RUN_ID}/attempts/{RUN_ATTEMPT + 1}")
+        with patch.object(activation.subprocess, "run", side_effect=(
+            self.current_gh(), self.gh_result(invocation_id=previous_invocation))):
             with self.assertRaisesRegex(ValueError, "did not bind"):
                 activation.verify_artifact_attestation(
                     self.archive, COMMIT, ARCH, run_id=RUN_ID, run_attempt=RUN_ATTEMPT,
@@ -274,6 +290,7 @@ class ArtifactImportTests(unittest.TestCase):
             "repository_id": activation.ARTIFACT_REPOSITORY_ID,
             "workflow": activation.ARTIFACT_WORKFLOW,
             "source_ref": activation.ARTIFACT_SOURCE_REF,
+            "invocation_id": f"https://github.com/{activation.ARTIFACT_REPOSITORY}/actions/runs/{RUN_ID}/attempts/{RUN_ATTEMPT}",
             "commit": cls.commit,
             "architecture": ARCH,
             "run_id": RUN_ID,
