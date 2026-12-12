@@ -1,0 +1,10 @@
+[Unit]
+Description=CommandOS independent release controller
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/commandos/release-controller/bin/release_controller.py
+TimeoutStartSec=20min
+UMask=0077
+NoNewPrivileges=yes
