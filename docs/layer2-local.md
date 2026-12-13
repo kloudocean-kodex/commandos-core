@@ -22,6 +22,12 @@ Expected evidence is two visible versions, three stored source occurrences and t
 - Changed WhatsApp payloads for a scoped native message are preserved as private versions. Searchable transcript contents and delivery versions have separate purposes. No live webhook calls the new version store.
 - Search returns only authorized published source versions. The default source view retains every occurrence. The canonical view links only the exact published versions and ordered occurrences covered by an authorized review, preserving edited revisions and repeated messages. Unreviewed or clipped histories and live/archive identity joins require separate evidence.
 - The Windows smoke does not attest POSIX permissions, actual process loss on Linux, independent encrypted host-loss recovery, current Nexus resource isolation, provider grants, or historical corpus completeness. The isolated Linux canary and one authorized member are controlled later steps.
+- The resolver defaults (128 KiB archive, 1 MiB member/related-byte budget, 1,000 members) are the conservative synthetic-canary profile. Do not raise them globally. A larger source profile needs measured archive/member sizes and explicit source authorization; no production-sized profile is accepted yet.
+- Archive bytes are rehashed when a pinned member is opened. Keep that assurance for now; measure repeated hash and receipt-verification costs on approved source sizes and ARM64 before considering a cache or staging optimization. No cache is currently trusted.
+
+## Layer 2 validation bundle
+
+`tests/test_layer2_package.py` builds a separate deterministic bundle containing the exact baseline runtime plus the opt-in Layer 2 runtime and its five test modules. It runs those tests from the bundle's clean `runtime/` layout. The bundle is validation-only, marked non-activatable, and does not change `release-package.json`, the default runtime package, services, or activation.
 
 ## Off-host Linux check
 

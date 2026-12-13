@@ -6,7 +6,12 @@ import sys
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+project_root = Path(__file__).resolve().parents[1]
+runtime_path = project_root / "runtime"
+if runtime_path.is_dir():
+    sys.path[:0] = [str(runtime_path), str(project_root / "tools")]
+else:
+    sys.path.insert(0, str(project_root / "scripts"))
 from layer2_chatgpt import FramingError, iter_conversations
 
 
