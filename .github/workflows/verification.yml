@@ -1,9 +1,9 @@
 name: CommandOS verification
 on:
   push:
-    branches: [main, 'phase2/**', 'phase3/**']
+    branches: [main, 'phase2/**', 'phase3/**', 'phase4/**', 'cursor/**', 'codex/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'phase4/persistent-release']
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,7 +19,42 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: python3 -m unittest discover -s tests -v
 
-      - name: Stage exact CI commit and rerun candidate tests
-        run: python3 scripts/stage_release.py --repo . --commit "$GITHUB_SHA" --releases "$RUNNER_TEMP/commandos-releases"
+  package:
+    if: github.event_name != 'pull_request'
+    needs: tests
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: stage
+        name: Stage and test exact CI commit
+        run: |
+          candidate="$(python3 scripts/stage_release.py --repo . --commit "$GITHUB_SHA" --releases "$RUNNER_TEMP/commandos-releases")"
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+      - id: upload
+        name: Retain immutable tested runtime package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: commandos-runtime-${{ github.sha }}-${{ runner.arch }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ steps.stage.outputs.candidate }}
+          if-no-files-found: error
+          retention-days: 90
+      - name: Attest exact uploaded package digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: commandos-runtime-${{ github.sha }}-${{ runner.arch }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          subject-digest: sha256:${{ steps.upload.outputs.artifact-digest }}

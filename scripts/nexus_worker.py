@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """CommandOS Nexus worker v2: fixed typed jobs, local ledger and dashboard.
-No dependencies beyond Python 3 on Linux. Public replies contain only job status.
+No dependencies beyond Python 3 on Linux. Health replies use allowlisted host metrics.
 """
 import datetime as dt
 import fcntl
 import html
 import json
+import math
 import os
 import platform
 import re
@@ -19,26 +20,52 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from private_task_ledger import initialize as initialize_private_tasks
+
 ROOT = Path.home() / "commandos"
 TITLE = "CommandOS: task v2"
 MARKER = "<!-- commandos-task-v2 -->"
-JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery", "capabilities-demo"}
+JOBS = {"healthcheck", "connectivity", "inventory", "dashboard-refresh", "oci-discovery", "capabilities-demo", "drive-inventory"}
+HEALTH_TIMERS = ("commandos-nexus.timer", "commandos-heartbeat.timer")
+HEALTH_SERVICES = ("commandos-nexus.service", "commandos-heartbeat.service")
+HEALTH_UNITS = tuple(sorted(HEALTH_TIMERS + HEALTH_SERVICES))
+UNIT_STATES = {"active", "activating", "deactivating", "failed", "inactive", "maintenance", "reloading"}
+UNIT_HEALTH = {"scheduled", "running", "succeeded", "failed", "inactive", "unpersisted", "stale", "unknown", "unavailable"}
+UNIT_PROPERTIES = ("LoadState", "ActiveState", "SubState", "UnitFileState", "Result",
+                   "ExecMainCode", "ExecMainStatus", "ExecMainExitTimestampMonotonic")
+# Allow each timer's configured interval, accuracy and maximum service runtime.
+SERVICE_RESULT_MAX_AGE = {"commandos-nexus.service": 360, "commandos-heartbeat.service": 420}
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
-def health():
+def health(disk_path="/"):
     mem = {}
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        key, value = line.split(":", 1)
-        if key in ("MemTotal", "MemAvailable"):
-            mem[key] = int(value.split()[0]) * 1024
-    disk = shutil.disk_usage("/")
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            match = re.fullmatch(r"\s*([0-9]+)\s+kB\s*", value)
+            if key in ("MemTotal", "MemAvailable") and match:
+                mem[key] = int(match[1]) * 1024
+    except (OSError, UnicodeError):
+        pass
+    try:
+        disk = shutil.disk_usage(disk_path)
+    except OSError:
+        disk = None
+    try:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        uptime = int(uptime) if math.isfinite(uptime) and uptime >= 0 else None
+    except (OSError, UnicodeError, IndexError, ValueError):
+        uptime = None
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = None
     return {"architecture": platform.machine(), "cpus": os.cpu_count(),
-            "memory_total": mem["MemTotal"], "memory_available": mem["MemAvailable"],
-            "disk_total": disk.total, "disk_free": disk.free,
-            "uptime_seconds": int(float(Path("/proc/uptime").read_text().split()[0])),
-            "load_1m": os.getloadavg()[0]}
+            "memory_total": mem.get("MemTotal"), "memory_available": mem.get("MemAvailable"),
+            "disk_total": disk.total if disk else None, "disk_free": disk.free if disk else None,
+            "uptime_seconds": uptime, "load_1m": load}
 
 def atomic_write(path, content):
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -108,13 +135,21 @@ def execute(kind, api, base):
     if kind == "capabilities-demo":
         from integration_demo import run_demo
         return run_demo()
-    if kind in ("healthcheck", "dashboard-refresh"):
+    if kind == "healthcheck":
+        return healthcheck_report()
+    if kind == "dashboard-refresh":
         return health()
     if kind == "inventory":
         return {"health": health(), "python": platform.python_version(),
                 "system": platform.system(), "release": platform.release(),
                 "tools": {name: bool(shutil.which(name)) for name in
                           ("git", "docker", "oci", "aws", "gcloud", "az", "tofu", "ansible")}}
+    if kind == "drive-inventory":
+        from drive_inventory import CONFIG, inventory, publish
+        import uuid
+        target = ROOT / "private" / "manifests" / ("drive-job-" + uuid.uuid4().hex + ".json")
+        summary = publish(inventory(CONFIG), target)
+        return {"local_manifest_written": True, "summary": summary}
     if kind == "oci-discovery":
         python = ROOT / "venvs" / "oci" / "bin" / "python"
         adapter = ROOT / "runtime" / "oci_discovery.py"
@@ -133,18 +168,232 @@ def execute(kind, api, base):
         return {"github_api": bool(meta.get("id"))}
     raise ValueError("Unknown job")
 
+def installed_revision(root):
+    """Local HQ evidence only; a missing/invalid marker is explicitly unknown."""
+    try:
+        value = (root / "runtime" / "installed-commit").read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+def _safe_text(value):
+    if not isinstance(value, str) or not value:
+        return "unknown"
+    cleaned = "".join(ch for ch in value if ch.isalnum() or ch in " ._-/")
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:80] or "unknown"
+
+
+def _num(value):
+    if type(value) is bool:
+        return "unknown"
+    if type(value) is int and value >= 0:
+        return str(value)
+    if type(value) is float and value >= 0 and math.isfinite(value):
+        return f"{value:.2f}"
+    return "unknown"
+
+
+def os_pretty():
+    try:
+        text = Path("/etc/os-release").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return platform.system() or "unknown"
+    name = ""
+    for line in text.splitlines():
+        if line.startswith("PRETTY_NAME="):
+            name = line.split("=", 1)[1].strip().strip('"')
+            break
+    cleaned = _safe_text(name)
+    return cleaned if cleaned != "unknown" else (platform.system() or "unknown")
+
+
+def unit_properties(unit):
+    proc = subprocess.run(["systemctl", "--user", "show", "--all",
+                           "--property=" + ",".join(UNIT_PROPERTIES), "--", unit],
+                          capture_output=True, text=True, timeout=2)
+    values = {}
+    for line in proc.stdout.splitlines():
+        name, _, value = line.partition("=")
+        if name in UNIT_PROPERTIES:
+            values[name] = value
+    return values if proc.returncode == 0 or values.get("LoadState") == "not-found" else None
+
+
+def unit_observation(unit, values, now_us):
+    if values is None:
+        return {"active": "unavailable", "health": "unavailable"}
+    if isinstance(values, str):
+        values = {"ActiveState": values}
+    load = values.get("LoadState")
+    active = values.get("ActiveState")
+    active = active if active in UNIT_STATES else "unknown"
+    result = values.get("Result")
+    if (
+        load in {"not-found", "masked", "error", "bad-setting"}
+        or active == "failed"
+        or (unit in HEALTH_SERVICES and load == "loaded" and result not in {None, "", "success"})
+    ):
+        status = "failed"
+    elif load != "loaded":
+        status = "unknown"
+    elif unit in HEALTH_TIMERS:
+        status = "inactive"
+        if active == "active" and values.get("SubState") in {"waiting", "running"}:
+            enabled = values.get("UnitFileState")
+            status = "scheduled" if enabled == "enabled" else "unpersisted" if enabled else "unknown"
+    elif active in {"active", "activating", "deactivating", "reloading"}:
+        status = "running"
+    else:
+        status = "unknown"
+        finished = values.get("ExecMainExitTimestampMonotonic", "")
+        if (
+            active == "inactive" and values.get("SubState") == "dead" and result == "success"
+            and values.get("ExecMainCode") == "1" and values.get("ExecMainStatus") == "0"
+            and isinstance(finished, str) and re.fullmatch(r"[1-9][0-9]{0,19}", finished)
+        ):
+            elapsed_us = now_us - int(finished)
+            if elapsed_us >= 0:
+                status = "succeeded" if elapsed_us <= SERVICE_RESULT_MAX_AGE[unit] * 1_000_000 else "stale"
+    return {"active": active, "health": status}
+
+
+def systemd_health(runner=None):
+    """Observe scheduling and last oneshot result without changing user units."""
+    details = {}
+    for unit in HEALTH_UNITS:
+        try:
+            values = (runner or unit_properties)(unit)
+        except (OSError, subprocess.TimeoutExpired):
+            values = None
+        details[unit] = unit_observation(unit, values, time.monotonic_ns() // 1000)
+    return details
+
+
+def worker_snapshot_health(root, revision):
+    """Use the worker's existing private status evidence without exposing its contents."""
+    if revision == "unknown":
+        return "unknown"
+    try:
+        with (root / "state" / "status.json").open(encoding="utf-8") as source:
+            snapshot = json.loads(source.read(65_537))
+        if not isinstance(snapshot, dict) or snapshot.get("installed_commit") != revision:
+            return "unknown"
+        observed = dt.datetime.fromisoformat(snapshot.get("updated_at"))
+        age = (dt.datetime.now(dt.timezone.utc) - observed).total_seconds()
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return "unknown"
+    if age < 0:
+        return "unknown"
+    if age > SERVICE_RESULT_MAX_AGE["commandos-nexus.service"]:
+        return "stale"
+    state = snapshot.get("worker_status")
+    if state == "online":
+        return "online"
+    if state == "rate-limit backoff":
+        return "rate-limit-backoff"
+    return "failed" if isinstance(state, str) and state.startswith("error: ") else "unknown"
+
+
+def operational_health(revision, units, worker_status):
+    results = {item["health"] for item in units.values()}
+    if results & {"failed", "inactive", "unpersisted", "stale"} or worker_status in {"failed", "rate-limit-backoff", "stale"}:
+        return "degraded"
+    if revision == "unknown" or results & {"unknown", "unavailable"} or worker_status != "online":
+        return "unknown"
+    return "in-progress" if "running" in results else "healthy"
+
+
+def healthcheck_report(root=None, runner=None):
+    """Host metrics for the public healthcheck reply. No names, tokens, or paths."""
+    root = ROOT if root is None else Path(root)
+    snap = health(root)
+    revision = installed_revision(root) or "unknown"
+    units = systemd_health(runner)
+    worker_status = worker_snapshot_health(root, revision)
+    return {"cpu_count": snap["cpus"], "load_1m": snap["load_1m"],
+            "ram_total_bytes": snap["memory_total"], "ram_available_bytes": snap["memory_available"],
+            "disk_total_bytes": snap["disk_total"], "disk_free_bytes": snap["disk_free"],
+            "uptime_seconds": snap["uptime_seconds"], "os": os_pretty(),
+            "systemd": {unit: data["active"] for unit, data in units.items()},
+            "systemd_health": {unit: data["health"] for unit, data in units.items()},
+            "worker_snapshot_health": worker_status,
+            "operational_health": operational_health(revision, units, worker_status),
+            "revision": revision, "observed_at": stamp(), "spend_usd": None}
+
+
+def public_reply(kind, status, result=None):
+    lines = [MARKER, "Task: " + kind, "Result: " + status]
+    if kind != "healthcheck":
+        return "\n".join(lines)
+    data = result if isinstance(result, dict) else {}
+    metrics = (
+        ("CPU", "cpu_count", "cpus"),
+        ("Load_1m", "load_1m", "load_1m"),
+        ("RAM_total_bytes", "ram_total_bytes", "memory_total"),
+        ("RAM_available_bytes", "ram_available_bytes", "memory_available"),
+        ("Disk_total_bytes", "disk_total_bytes", "disk_total"),
+        ("Disk_free_bytes", "disk_free_bytes", "disk_free"),
+        ("Uptime_seconds", "uptime_seconds", "uptime_seconds"),
+    )
+    lines.extend(label + ": " + _num(data.get(field, data.get(previous_field)))
+                 for label, field, previous_field in metrics)
+    lines.append("OS: " + _safe_text(data.get("os")))
+    systemd = data.get("systemd") if isinstance(data.get("systemd"), dict) else {}
+    parts = [unit + "=" + (systemd[unit] if systemd[unit] in UNIT_STATES | {"unknown", "unavailable"} else "unknown")
+             for unit in HEALTH_UNITS if unit in systemd and isinstance(systemd[unit], str)]
+    lines.append("Systemd: " + (" ".join(parts) if parts else "unknown"))
+    revision = data.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        revision = "unknown"
+    lines.append("Revision: " + revision)
+    health_states = data.get("systemd_health") if isinstance(data.get("systemd_health"), dict) else {}
+    units = [unit + "=" + health_states[unit] for unit in HEALTH_UNITS
+             if unit in health_states and isinstance(health_states[unit], str) and health_states[unit] in UNIT_HEALTH]
+    lines.append("Unit_health: " + (" ".join(units) if units else "unknown"))
+    overall = data.get("operational_health")
+    lines.append("Operational_health: " + (overall if overall in ("healthy", "in-progress", "degraded", "unknown") else "unknown"))
+    snapshot = data.get("worker_snapshot_health")
+    lines.append("Worker_snapshot: " + (snapshot if snapshot in ("online", "rate-limit-backoff", "failed", "stale") else "unknown"))
+    lines.append("Spend_usd: unknown")
+    return "\n".join(lines)
+
+
+def has_reported_reply(comment, author, reply, kind, result):
+    if comment.get("user", {}).get("id") != author:
+        return False
+    body = comment.get("body")
+    if body == reply:
+        return True
+    if kind != "healthcheck" or (isinstance(result, dict) and "systemd_health" in result):
+        return False
+    header = "\n".join(reply.splitlines()[:3])
+    if body == header:
+        return True
+    if not isinstance(result, dict):
+        return False
+    # Match older receipts already posted for this persisted job during an upgrade.
+    legacy = [line for line in reply.splitlines()
+              if not line.startswith(("Unit_health:", "Operational_health:", "Worker_snapshot:", "Spend_usd:"))]
+    legacy.append("Spend_usd: " + ("0" if result.get("spend_usd") == 0 else "unknown"))
+    return body == "\n".join(legacy)
+
+
 def dashboard(db, state, status, remaining=None):
     counts = dict(db.execute("SELECT status, count(*) FROM task_results GROUP BY status"))
     recent = [dict(zip(("number", "job", "status", "finished", "reported"), row))
               for row in db.execute("SELECT number, kind, status, finished, reported FROM task_results ORDER BY finished DESC LIMIT 20")]
     snapshot = {"version": 2, "updated_at": stamp(), "worker_status": status,
+                "installed_commit": installed_revision(ROOT),
                 "github_rate_remaining": remaining, "capacity": health(), "counts": counts,
                 "recent_jobs": recent, "supported_jobs": sorted(JOBS)}
     atomic_write(state / "status.json", json.dumps(snapshot, indent=2))
     h = snapshot["capacity"]
-    gib = lambda n: f"{n / 2**30:.1f} GiB"
+    gib = lambda n: f"{n / 2**30:.1f} GiB" if n is not None else "unknown"
     metrics = [("CPU", h["cpus"]), ("Memory available", gib(h["memory_available"])),
                ("Disk free", gib(h["disk_free"])), ("Worker", status),
+               ("Runtime revision", (snapshot["installed_commit"] or "unknown")[:12]),
                ("Completed jobs", counts.get("passed", 0)), ("Failed jobs", counts.get("failed", 0))]
     esc = lambda x: html.escape(str(x))
     cards = "".join(f"<section><small>{esc(k)}</small><strong>{esc(v)}</strong></section>" for k,v in metrics)
@@ -186,7 +435,7 @@ def run(db, state):
                 continue
             number = issue["number"]
             key = str(meta["id"]) + ":" + str(issue["id"])
-            row = db.execute("SELECT kind,status FROM task_results WHERE id=?", (key,)).fetchone()
+            row = db.execute("SELECT kind,status,result FROM task_results WHERE id=?", (key,)).fetchone()
             if row is None:
                 try:
                     result = execute(kind, api, base)
@@ -201,11 +450,15 @@ def run(db, state):
                 if row[0] != kind:
                     continue
                 status = row[1]
-            reply = MARKER + "\nTask: " + kind + "\nResult: " + status
+                try:
+                    result = json.loads(row[2]) if row[2] else None
+                except json.JSONDecodeError:
+                    result = None
+            reply = public_reply(kind, status, result)
             found = False
             for p in range(1, 11):
                 comments = api.call(base + f"/issues/{number}/comments?per_page=100&page={p}")
-                if any(c.get("user", {}).get("id") == author and c.get("body") == reply for c in comments):
+                if any(has_reported_reply(c, author, reply, kind, result) for c in comments):
                     found = True
                     break
                 if len(comments) < 100:
@@ -236,6 +489,14 @@ def main():
             return
         with sqlite3.connect(state / "worker.sqlite3") as db:
             db.execute("CREATE TABLE IF NOT EXISTS task_results (id TEXT PRIMARY KEY, number INTEGER, kind TEXT, status TEXT, finished TEXT, result TEXT, reported INTEGER)")
+            initialize_private_tasks(db)
+            try:
+                import private_task_ledger as tasks
+                tasks.recover_expired_executions(db, tenant="nexus", employee="nexus-timer",
+                                                 now=int(time.time()))
+                db.commit()
+            except Exception as exc:
+                print("Recovery error: " + type(exc).__name__, file=sys.stderr)
             try:
                 run(db, state)
             except Exception as exc:

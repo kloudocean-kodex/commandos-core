@@ -1,0 +1,12 @@
+name: CommandOS release approval marker
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  approval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: commandos-release-approval
+    steps:
+      - run: echo "Approval marker only; no deployment or secrets."
