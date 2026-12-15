@@ -291,18 +291,25 @@ class Catalog:
         snapshot_id, manifest, checkpoint, count, stored_digest = snapshot
         hasher = _hasher(key, manifest, checkpoint)
         actual_count = 0
+        # Staged records have no index yet. Once published, a receipt must
+        # also bind each searchable row to its original tenant and text.
         rows = self.db.execute(
-            "SELECT ordinal, locator, start_byte, end_byte, raw_sha256, body, details, raw "
-            "FROM layer2_records WHERE snapshot_id=? ORDER BY ordinal", (snapshot_id,),
+            "SELECT c.id IS NULL OR (f.scope IS ? AND f.body IS r.body), "
+            "r.ordinal, r.locator, r.start_byte, r.end_byte, r.raw_sha256, r.body, r.details, r.raw "
+            "FROM layer2_records r LEFT JOIN layer2_receipts c ON c.snapshot_id=r.snapshot_id "
+            "LEFT JOIN layer2_search f ON f.rowid=r.id WHERE r.snapshot_id=? ORDER BY r.ordinal",
+            (_scope(key[0]), snapshot_id),
         )
-        try:
-            for actual_count, row in enumerate(rows, 1):
-                ordinal, *record = row
+        for actual_count, row in enumerate(rows, 1):
+            projection_matches, ordinal, *record = row
+            if not projection_matches:
+                raise CatalogConflict("Search projection does not match publish authority")
+            try:
                 if ordinal != actual_count:
                     raise ValueError("Missing or out-of-order record")
                 _frame(hasher, (ordinal, *_record(*record)[:-1]))
-        except (ValueError, TypeError) as exc:
-            raise CatalogConflict("Stored record evidence changed") from exc
+            except (ValueError, TypeError) as exc:
+                raise CatalogConflict("Stored record evidence changed") from exc
         if (actual_count, hasher.hexdigest()) != (count, stored_digest):
             raise CatalogConflict("Stored snapshot evidence changed")
 

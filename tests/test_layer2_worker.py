@@ -18,7 +18,7 @@ if runtime_path.is_dir():
 else:
     sys.path.insert(0, str(project_root / "scripts"))
 
-from layer2_catalog import Catalog
+from layer2_catalog import Catalog, CatalogConflict
 from layer2_sources import Grant, MemberPin, Resolver, SourceUnavailable
 from layer2_worker import LocalLayer2
 import nexus_heartbeat
@@ -188,6 +188,39 @@ class Layer2WorkerTests(unittest.TestCase):
         with patch.object(self.catalog, "search", side_effect=revoke):
             with self.assertRaises(SourceUnavailable):
                 self.worker.search("owner", "alpha", "orchard")
+
+    def test_published_search_drift_fails_closed_only_for_affected_snapshots(self):
+        self.add_member()
+        self.add_member(snapshot="two", version="v2")
+        self.assertEqual(self.run_job()["status"], "succeeded")
+        self.assertEqual(self.run_job(snapshot="two")["status"], "succeeded")
+        row = self.catalog_db.execute(
+            "SELECT rowid, scope, body FROM layer2_search ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        for change in ("body", "scope", "missing"):
+            with self.subTest(change=change):
+                with self.catalog_db:
+                    if change == "body":
+                        self.catalog_db.execute("UPDATE layer2_search SET body='ghost' WHERE rowid=?", (row[0],))
+                    elif change == "scope":
+                        self.catalog_db.execute("UPDATE layer2_search SET scope='other' WHERE rowid=?", (row[0],))
+                    else:
+                        self.catalog_db.execute("DELETE FROM layer2_search WHERE rowid=?", (row[0],))
+                try:
+                    for view in ("source", "canonical"):
+                        with self.assertRaises(CatalogConflict):
+                            self.worker.search("view-one", "alpha", "ghost", snapshot="one", view=view)
+                    with self.assertRaises(CatalogConflict):
+                        self.worker.dashboard("owner", "alpha")
+                    with self.assertRaises(CatalogConflict):
+                        self.catalog.recover("alpha", "fixture", "v1")
+                    self.assertEqual(len(self.worker.search("owner", "alpha", "orchard", snapshot="two")), 1)
+                finally:
+                    with self.catalog_db:
+                        self.catalog_db.execute(
+                            "INSERT OR REPLACE INTO layer2_search(rowid, scope, body) VALUES(?, ?, ?)", row,
+                        )
+        self.assertEqual(len(self.worker.search("owner", "alpha", "orchard")), 2)
 
     def test_changed_delivery_is_durable_private_and_deduplicated(self):
         first_raw = b'{"id":"fixture-one","body":"first delivery"}'

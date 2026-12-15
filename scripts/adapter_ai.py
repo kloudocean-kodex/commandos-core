@@ -1,4 +1,5 @@
-"""Free-tier text generation. Pollinations is first; keyed providers join only when a key file exists."""
+"""Bounded provider probes and opt-in, offline inference planning."""
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,96 @@ PROVIDERS = (
     {"name": "nexus-local", "model": "qwen2.5-0.5b-instruct-q4_k_m", "needs_key": False},
 )
 LOCAL_FOLDER = "commandos/venvs/local-inference"
+
+
+def _model_reason(route, at, input_tokens, output_tokens, min_quality, timeout_ms):
+    """Additional checks after the private router verifies exact scope and cost."""
+    from resource_headroom import assess
+
+    model = route["model_requested"]
+    if route["kind"] not in ("host", "model_api") or not model:
+        return "unsupported_model"
+    if route["kind"] != "host" and route["data_class"] != "public":
+        return "local_only"
+    if route.get("entitled") is not True:
+        return "entitlement_unverified"
+    if (route.get("evaluated_model") != model or route.get("evaluated_operation") != route["operation"]
+            or type(route.get("quality_pct")) is not int or not min_quality <= route["quality_pct"] <= 100):
+        return "quality_unproven"
+    for field in ("context_tokens", "output_limit", "latency_ms", "in_flight", "reserved_tokens"):
+        if type(route.get(field)) is not int or route[field] < 0:
+            return "resource_unknown"
+    if route["in_flight"] >= route["max_concurrency"]:
+        return "busy"
+    # The worst-case execution window must fit both the grant and quota day.
+    now = int(at.timestamp())
+    if (not 0 < route["latency_ms"] <= timeout_ms
+            or timeout_ms >= 1000 * min(route["expires_at"] - now, 86400 - now % 86400)):
+        return "deadline"
+    tokens = input_tokens + output_tokens
+    if tokens > route["context_tokens"] or output_tokens > route["output_limit"]:
+        return "model_limit"
+
+    # Only support verified UTC-day token counters. Other accounting units,
+    # reset schedules and request-only entitlements require their own policy.
+    allowance, usage = route.get("allowance"), route.get("usage")
+    capacity = assess(allowance, usage, at, max_age=timedelta(minutes=5))
+    if capacity["remaining"] is None:
+        return "quota_unknown"
+    if (allowance["provider"] != route["provider_id"] or allowance["scope"] != route["account_id"]
+            or allowance["resource"] != model or allowance["unit"] != "tokens"
+            or allowance["period"] != at.date().isoformat()
+            or datetime.fromisoformat(usage["observed_at"].replace("Z", "+00:00")).astimezone(timezone.utc).date()
+            != at.date()):
+        return "quota_scope"
+    if capacity["remaining"] < tokens + route["reserved_tokens"]:
+        return "quota_insufficient"
+    return "eligible"
+
+
+def plan_inference(routes, *, tenant, employee, operation, data_class, now,
+                   input_tokens=None, output_tokens=None, min_quality=None,
+                   timeout_ms=None, queue_depth=None):
+    """Plan one already-authorized operation without prompts, keys or model calls.
+
+    The caller supplies trusted scoped evidence and worst-case token counts,
+    including prompt overhead. A candidate still needs an atomic reservation
+    and permission recheck before execution. This never dispatches or retries.
+    """
+    from execution_router import PRIVATE_ROUTE_FIELDS, PRIVATE_SCOPE, select_private_route
+
+    if data_class not in ("public", "internal", "client-private"):
+        raise ValueError("Unsupported data class")
+    scope = dict(tenant=tenant, employee=employee, operation=operation, data_class=data_class)
+    if operation == "classify_queue":
+        select_private_route((), now=now, **scope)  # Validate scope and clock, no route access.
+        if type(queue_depth) is not int or queue_depth < 0:
+            raise ValueError("Explicit queue depth required")
+        return {"status": "deterministic", "queue_analysis": "EMPTY" if not queue_depth else "PENDING"}
+    if (queue_depth is not None or any(type(n) is not int or n <= 0
+                                      for n in (input_tokens, output_tokens, min_quality, timeout_ms))
+            or min_quality > 100):
+        raise ValueError("Explicit positive token, quality and timeout bounds required")
+
+    rows = tuple(routes)
+    _, reasons = select_private_route(rows, now=now, **scope)
+    at = datetime.fromtimestamp(now, timezone.utc)
+    candidates = []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("route_id"), str)
+                or any(row.get(k) != scope[k] for k in PRIVATE_SCOPE)
+                or reasons.get(row["route_id"]) != "eligible"):
+            continue
+        reason = _model_reason(row, at, input_tokens, output_tokens, min_quality, timeout_ms)
+        reasons[row["route_id"]] = reason
+        if reason == "eligible":
+            candidates.append(row)
+    if not candidates:
+        return {"status": "defer", "dispositions": reasons}
+    winner = min(candidates, key=lambda r: (r["kind"] != "host", r["rank"], -r["quality_pct"], r["route_id"]))
+    return {"status": "candidate", "route": {k: winner[k] for k in PRIVATE_ROUTE_FIELDS},
+            "tokens_to_reserve": input_tokens + output_tokens, "timeout_ms": timeout_ms,
+            "quality_pct": winner["quality_pct"], "dispositions": reasons}
 
 
 def local_inference(prompt, *, max_tokens=48):

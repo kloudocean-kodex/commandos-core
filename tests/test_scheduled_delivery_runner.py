@@ -204,6 +204,36 @@ class ScheduledDeliveryRunnerTests(unittest.TestCase):
         self.assertEqual(report["reporting"]["scheduled_delivery"], {"state": "awaiting-natural-heartbeat"})
         self.assertEqual(self.posts, [])
 
+    def test_invalid_inbox_id_or_mismatched_provenance_cannot_close_unknown_dispatch(self):
+        self.enable()
+        self.provider_error = TimeoutError("Fixture provider may have accepted the operation")
+        scheduled = self.tick()["reporting"]["scheduled_delivery"]
+        self.assertEqual(scheduled["state"], "unknown")
+        message = EmailMessage(policy=policy.SMTP)
+        message["From"] = MAILBOX
+        message["To"] = OWNER
+        message["Subject"] = delivery.REPORT_SUBJECT
+        message["Message-ID"] = "<fixture-message@example.test>"
+        message.set_content(self.posts[0]["content"])
+        original = message.as_bytes()
+        invalid = original.replace(b"<fixture-message@example.test>", b"malformed-id")
+        args = dict(day="2026-12-07", config=delivery.load_delivery_config(self.root), now=self.time)
+        with closing(sqlite3.connect(self.database)) as db:
+            with self.subTest(evidence="invalid Message-ID"), self.assertRaises(ledger.TaskConflict):
+                delivery.reconcile_inbox_export(db, message_bytes=invalid, **args)
+            with db:
+                db.execute("UPDATE scheduled_report_provenance SET report_sha256=?", ("0" * 64,))
+            with self.subTest(evidence="different report digest"), self.assertRaises(ledger.TaskConflict):
+                delivery.reconcile_inbox_export(db, message_bytes=original, **args)
+            self.assertEqual(db.execute("SELECT state, inbox_message_id, inbox_observed_at "
+                                        "FROM scheduled_report_delivery").fetchone(), ("unknown", None, None))
+            with db:
+                db.execute("UPDATE scheduled_report_provenance SET report_sha256=?", (scheduled["report_sha256"],))
+            receipt = delivery.reconcile_inbox_export(db, message_bytes=original, **args)
+            self.assertEqual(receipt.state, "delivered")
+            self.assertEqual(delivery.reconcile_inbox_export(db, message_bytes=original, **args), receipt)
+        self.assertEqual(len(self.posts), 1)
+
     def test_provider_timeout_holds_and_matches_only_the_exact_owner_inbox_message(self):
         self.enable()
         self.provider_error = TimeoutError("Fixture provider may have accepted the operation")
