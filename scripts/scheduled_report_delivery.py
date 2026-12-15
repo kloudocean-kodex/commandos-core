@@ -383,7 +383,7 @@ def send_scheduled_report(db, output, config, *, heartbeat_id, report_id, execut
     return {"state": receipt.state, "report_id": receipt.report_id, "report_sha256": receipt.report_sha256}
 
 
-def reconcile_inbox(db, *, day, recipient, owner_recipient, body, message_id, now):
+def reconcile_inbox(db, *, day, recipient, owner_recipient, body, message_id, now, natural_config=None):
     """Record an exact-body match supplied by a trusted read-only owner inbox integration."""
     ledger.check_utc_second(now)
     ledger.checked(MESSAGE_ID, message_id)
@@ -392,6 +392,15 @@ def reconcile_inbox(db, *, day, recipient, owner_recipient, body, message_id, no
     target_sha = sha256(target.encode("utf-8")).hexdigest()
     body_sha = _normalized_body_digest(body)
     with ledger.transaction(db):
+        if natural_config is not None:
+            # Check the send and its provenance in the same transaction as the state change.
+            context = db.execute("""SELECT p.revision, p.sender_sha256
+                                    FROM scheduled_report_provenance AS p
+                                    JOIN scheduled_report_delivery AS d
+                                      ON d.report_day=p.report_day AND d.report_sha256=p.report_sha256
+                                    WHERE p.report_day=?""", (day,)).fetchone()
+            if context != (natural_config.revision, sha256(natural_config.sender.encode("utf-8")).hexdigest()):
+                raise ledger.TaskConflict("Inbox message requires matching natural dispatch provenance")
         row = db.execute("""SELECT state, recipient_sha256, body_sha256, dispatch_at, inbox_message_id
                             FROM scheduled_report_delivery WHERE report_day=?""", (day,)).fetchone()
         if (row is None or row[0] not in ("unknown", "accepted", "delivered")
@@ -423,18 +432,16 @@ def reconcile_inbox_export(db, *, day, message_bytes, config, now):
             normalize_recipient(headers[0].addresses[0].addr_spec) != expected
         ):
             raise ledger.TaskConflict("Inbox message sender or recipient differs")
-    if message.get_all("Subject", []) != [REPORT_SUBJECT] or len(message.get_all("Message-ID", [])) != 1:
+    # The RFC parser records a malformed Message-ID on the header, not the message.
+    identifiers = message.get_all("Message-ID", [])
+    if (message.get_all("Subject", []) != [REPORT_SUBJECT]
+            or len(identifiers) != 1 or identifiers[0].defects):
         raise ledger.TaskConflict("Inbox message subject or ID differs")
     body = message.get_body(preferencelist=("plain",))
     if message.defects or body is None or body.defects:
         raise ledger.TaskConflict("Inbox message has no verified plain report body")
-    with ledger.transaction(db):
-        context = db.execute("""SELECT revision, sender_sha256 FROM scheduled_report_provenance
-                                WHERE report_day=?""", (day,)).fetchone()
-    if context != (config.revision, sha256(config.sender.encode("utf-8")).hexdigest()):
-        raise ledger.TaskConflict("Inbox message requires matching natural dispatch provenance")
     return reconcile_inbox(db, day=day, recipient=recipient, owner_recipient=recipient,
-                           body=body.get_content(), message_id=str(message["Message-ID"]), now=now)
+                           body=body.get_content(), message_id=str(identifiers[0]), now=now, natural_config=config)
 
 
 def main(argv=None):
