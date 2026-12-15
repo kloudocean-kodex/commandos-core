@@ -95,10 +95,21 @@ def close_verified(db, grant, result):
                             input_sha256=grant["input_sha256"], now=now, deadline=grant["expires_at"])
     receipt = ledger.completed_receipt(db, **identity, task_id=task_id)
     if receipt:
+        # An identical result can appear in different evidence. A retry must
+        # reconcile the exact native attempt, including its original byte pin.
+        digest, attempt, completed_at = receipt
+        history = ledger.attempt_history(db, **identity, task_id=task_id)
         observed_at = int(time.time())
-        if observed_at < receipt[2] or not hmac.compare_digest(receipt[0], result):
+        if observed_at >= grant["expires_at"]:
+            raise ledger.TaskConflict("Owner grant expired")
+        linked = any(
+            number == attempt and state == "completed" and closed_at == completed_at
+            and provider == grant["provider"] and evidence == grant["evidence_sha256"]
+            for number, _, closed_at, state, provider, evidence in history
+        )
+        if not linked or observed_at < completed_at or not hmac.compare_digest(digest, result):
             raise ledger.TaskConflict("Native handoff receipt mismatch")
-        return {"task_id": task_id, "status": "already_completed", "attempt": receipt[1]}
+        return {"task_id": task_id, "status": "already_completed", "attempt": attempt}
 
     lease = ledger.claim(db, **identity, task_id=task_id, now=now)
     if lease is None:
