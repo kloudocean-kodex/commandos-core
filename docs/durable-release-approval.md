@@ -51,7 +51,12 @@ An owner-only, fsynced `approval-consumption.json` records preparation before
 staging. After preparation, intake rechecks local policy, installed and desired
 revisions, current workflow/review status, clock and CI identity. It then writes
 and fsyncs the desired pointer, followed by the consumed run high-water mark.
-The ordinary controller performs its existing activation/rollback transaction.
+After checkout, artifact verification and prepared-runtime smoke tests, a final
+gate refetches the exact review and CI evidence, checks expiry and local authority
+again, and records the runtime transaction immediately before stopping services.
+Failure at this gate leaves the running services and runtime untouched. Approval
+must be valid when that transaction begins; an already-started transaction keeps
+the existing rollback and interruption-recovery behavior.
 
 A restart at any journal boundary revalidates the same grant before activation,
 including after the consumed marker. Expiry, disabled policy, changed evidence or

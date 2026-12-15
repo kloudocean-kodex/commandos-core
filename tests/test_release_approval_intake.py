@@ -325,6 +325,7 @@ class ApprovalIntakeTests(unittest.TestCase):
     def test_controller_holds_existing_lock_through_intake_and_activates_once(self):
         import fcntl
         real_poll = m.poll
+        real_authorize = m.authorize_activation
         def intake(root, **kwargs):
             with (self.control / "lock").open("a") as lock:
                 with self.assertRaises(BlockingIOError):
@@ -332,8 +333,63 @@ class ApprovalIntakeTests(unittest.TestCase):
             return real_poll(root, **kwargs, fetch_json=self.fetch,
                              clock=lambda: self.now, prepare=self.prepare)
         with patch.object(m, "poll", side_effect=intake), patch.object(controller, "checkout"), \
-                patch.object(controller, "ctl"), patch.object(controller, "reconcile") as reconcile:
-            reconcile.side_effect = lambda *_args, **_kwargs: self.put(self.marker, self.new)
+                patch.object(controller, "ctl"), patch.object(controller, "reconcile") as reconcile, \
+                patch.object(m, "authorize_activation", side_effect=lambda root, **kwargs:
+                    real_authorize(root, **kwargs, fetch_json=self.fetch, clock=lambda: self.now)):
+            def activate(*_args, **kwargs):
+                kwargs["authorize"]()
+                self.assertEqual(json.loads((self.control / "state.json").read_text())["status"], "pending")
+                self.put(self.marker, self.new)
+            reconcile.side_effect = activate
             self.assertEqual(controller.tick(self.root)["status"], "activated")
             self.assertEqual(controller.tick(self.root)["status"], "already-installed")
             reconcile.assert_called_once()
+
+    def test_final_gate_binds_receipt_and_checks_expiry_after_preparation(self):
+        receipt = self.poll()
+        kwargs = dict(current=self.old, target=self.new, receipt=receipt,
+                      fetch_json=self.fetch, clock=lambda: self.now)
+        result = m.authorize_activation(self.root, **kwargs)
+        self.assertEqual(result["run_id"], 13)
+        receipt["ci_run_attempt"] = 2
+        with self.assertRaisesRegex(ValueError, "binding changed"):
+            m.authorize_activation(self.root, **kwargs)
+        receipt["ci_run_attempt"] = 1
+        self.now += dt.timedelta(days=2)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            m.authorize_activation(self.root, **kwargs)
+        self.assertEqual(self.marker.read_text(), self.old)
+
+    def test_expiry_revocation_and_disable_during_checkout_do_not_touch_runtime(self):
+        real_poll, real_authorize = m.poll, m.authorize_activation
+        for change in ("expiry", "review", "policy"):
+            with self.subTest(change=change):
+                self.put(self.desired, self.old)
+                journal = self.control / m.JOURNAL
+                if journal.exists():
+                    journal.unlink()
+                self.now = dt.datetime(2026, 12, 16, tzinfo=dt.timezone.utc)
+                self.reviews[0]["state"] = "approved"
+                self.policy["enabled"] = True
+                self.save_policy()
+                def delay(*_):
+                    if change == "expiry":
+                        self.now += dt.timedelta(days=2)
+                    elif change == "review":
+                        self.reviews[0]["state"] = "rejected"
+                    else:
+                        self.policy["enabled"] = False
+                        self.save_policy()
+                with patch.object(m, "poll", side_effect=lambda root, **kwargs:
+                        real_poll(root, **kwargs, fetch_json=self.fetch, clock=lambda: self.now, prepare=self.prepare)), \
+                        patch.object(m, "authorize_activation", side_effect=lambda root, **kwargs:
+                        real_authorize(root, **kwargs, fetch_json=self.fetch, clock=lambda: self.now)), \
+                        patch.object(controller, "checkout", side_effect=delay), \
+                        patch.object(controller, "reconcile", side_effect=lambda *args, **kwargs: kwargs["authorize"]()), \
+                        patch.object(controller, "ctl") as ctl, patch.object(controller, "recover") as recover:
+                    with self.assertRaises(ValueError):
+                        controller.tick(self.root)
+                    ctl.assert_not_called()
+                    recover.assert_not_called()
+                    self.assertEqual(self.marker.read_text(), self.old)
+                    self.assertFalse((self.control / "state.json").exists())

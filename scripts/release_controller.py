@@ -128,11 +128,11 @@ def tick(root):
             return {"status": "awaiting-owner-approved-revision"}
         # The optional intake shares this lock and timer. Without an owner policy
         # it performs no network requests and preserves local approval behavior.
-        from release_approval_intake import poll
+        from release_approval_intake import poll, authorize_activation
         previous = installed(root)
         if previous is None:
             raise RuntimeError("No installed runtime; owner recovery required")
-        poll(root, current=previous, controller_state=old)
+        approval = poll(root, current=previous, controller_state=old)
         target = sha(desired.read_text().strip())
         if old.get("status") == "failed-recovered" and old.get("target") == target:
             return old
@@ -150,12 +150,25 @@ def tick(root):
         repo = control / "checkout"
         checkout(repo, target)
         txn = {"status": "pending", "previous": previous, "target": target}
-        record(state, txn)
+        guarded = approval.get("status") == "approved-release-armed"
+        begun = False
+        def begin_activation():
+            nonlocal begun
+            txn["approval"] = authorize_activation(root, current=previous, target=target, receipt=approval)
+            record(state, txn)
+            begun = True
+        if not guarded:
+            record(state, txn)
         try:
-            activation = reconcile(repo, root, target, verify_rollback=verify_rollback)
+            options = {"authorize": begin_activation} if guarded else {}
+            activation = reconcile(repo, root, target, verify_rollback=verify_rollback, **options)
+            if guarded and not begun:
+                raise RuntimeError("Runtime activation bypassed the approval gate")
             if verify_rollback and not activation.get("rollback"):
                 raise RuntimeError("Requested rollback verification was not recorded")
         except Exception:
+            if guarded and not begun:
+                raise
             recover(root, previous, target)
             record(state, {**txn, "status": "failed-recovered"})
             raise

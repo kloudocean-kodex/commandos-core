@@ -408,7 +408,7 @@ def sync_heartbeat(directory, expected, other, *, enable=True):
         ctl("is-active", "--quiet", HEARTBEAT_TIMER)
 
 
-def activate(root, commit, *, verify_rollback=False):
+def activate(root, commit, *, verify_rollback=False, authorize=None):
     import fcntl
     root = Path(root)
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -476,6 +476,8 @@ def activate(root, commit, *, verify_rollback=False):
             subprocess.run([sys.executable, "-B", "-c", smoke, *contract["smoke_imports"]],
                            cwd=prepared, check=True, timeout=60,
                            env={"PATH": os.defpath, "HOME": str(tmp), "LANG": "C.UTF-8"})
+            if authorize is not None:
+                authorize()
             def stop():
                 ctl("stop", TIMER)
                 ctl("stop", SERVICE)

@@ -29,7 +29,7 @@ def verify_candidate_sources(repo, candidate, commit):
     return contract
 
 
-def reconcile(repo, root, commit, *, verify_rollback=False):
+def reconcile(repo, root, commit, *, verify_rollback=False, authorize=None):
     import fcntl
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Full reviewed commit required")
@@ -53,7 +53,8 @@ def reconcile(repo, root, commit, *, verify_rollback=False):
             raise FileNotFoundError("The exact tested CI runtime artifact must be imported before activation")
         validate(candidate, commit)
         verify_candidate_sources(repo, candidate, commit)
-        result = activate(root, commit, verify_rollback=verify_rollback)
+        options = {"authorize": authorize} if authorize is not None else {}
+        result = activate(root, commit, verify_rollback=verify_rollback, **options)
         if result.get("installed") != commit:
             raise RuntimeError("Activation result mismatch")
         if (root / "runtime" / "installed-commit").read_text().strip() != commit:

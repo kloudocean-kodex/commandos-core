@@ -185,6 +185,56 @@ def _clock(clock):
     return value
 
 
+def authorize_activation(root, *, current, target, receipt, fetch_json=fetch,
+                         clock=lambda: datetime.now(timezone.utc)):
+    """Final gate after checkout, artifact verification and runtime smoke tests.
+
+    Called under the controller/coordinator/activation locks immediately before
+    recording the runtime transaction and stopping services. Failure leaves the
+    current runtime and services untouched. Validity is required when the runtime
+    transaction begins; recovery of an already-started transaction is separate.
+    """
+    root = Path(root)
+    control = root / "release-controller"
+    policy = _document(control / POLICY)
+    journal = _document(control / JOURNAL)
+    _journal(journal)
+    if policy.get("enabled") is not True:
+        raise ApprovalHold("Activation approval disabled")
+    if (journal["phase"] != "consumed" or journal["current"] != current
+            or journal["target"] != target or journal["workflow_sha256"] != policy.get("workflow_sha256")
+            or receipt.get("status") != "approved-release-armed"
+            or any(receipt.get(k) != journal[k] for k in ("run_id", "target", "ci_run_id", "ci_run_attempt"))):
+        raise ApprovalHold("Activation approval binding changed")
+    before = _clock(clock)
+    run = fetch_json(f"/actions/runs/{journal['run_id']}")
+    reviews = fetch_json(f"/actions/runs/{journal['run_id']}/approvals")
+    if not isinstance(run, dict) or run.get("id") != journal["run_id"]:
+        raise ApprovalHold("Activation approval identity changed")
+    blob = fetch_json(f"/contents/{PATH}?ref={target}")
+    if (not isinstance(blob, dict) or blob.get("encoding") != "base64" or blob.get("type") != "file"
+            or not isinstance(blob.get("content"), str) or len(blob["content"]) > 12000):
+        raise ApprovalHold("Invalid activation workflow content")
+    raw = base64.b64decode("".join(blob["content"].split()), validate=True)
+    ci = _ci(target, fetch_json)
+    if (ci["run_id"], ci["run_attempt"]) != (journal["ci_run_id"], journal["ci_run_attempt"]):
+        raise ApprovalHold("Activation CI binding changed")
+    now = _clock(clock)
+    if now < before:
+        raise ApprovalHold("Approval clock moved backwards")
+    validate_approval(run, reviews, raw,
+                     {**policy, "last_consumed_run_id": journal["previous_consumed_run_id"]},
+                     current, target, now)
+    info = control.stat()
+    if (info.st_uid != os.geteuid() or info.st_mode & 0o077
+            or _document(control / POLICY) != policy or _document(control / JOURNAL) != journal
+            or _revision(_read(root / "runtime/installed-commit")) != current
+            or _revision(_read(control / "desired-commit")) != target):
+        raise ApprovalHold("Release authority changed before activation")
+    return {"run_id": journal["run_id"], "authorized_at": now.isoformat(),
+            "ci_run_id": ci["run_id"], "ci_run_attempt": ci["run_attempt"]}
+
+
 def poll(root, *, current, controller_state, fetch_json=fetch,
          clock=lambda: datetime.now(timezone.utc),
          prepare=prepare_artifact, fault=lambda _phase: None):
