@@ -14,7 +14,8 @@ import time
 
 from activate_release import ctl
 from release_controller import syncdir
-from release_controller_attestation import MODULES, digest, inspect, read_regular, reference_file, verify_revision
+from release_controller_attestation import (MODULES, modules_for_revision, digest, inspect,
+                                            read_regular, reference_file, verify_revision)
 
 SERVICE = "commandos-release.service"
 TIMER = "commandos-release.timer"
@@ -99,7 +100,7 @@ def write_transaction(path, data):
 
 def module_directory_matches(directory, repo, revision):
     try:
-        for name in MODULES:
+        for name in modules_for_revision(repo, revision):
             expected = reference_file(repo, revision, "scripts/" + name)
             if digest(read_regular(directory / name)) != digest(expected):
                 return False
@@ -251,7 +252,7 @@ def _maintain_locked(root, repo, previous, candidate, unit_dir):
     # Prepare and retain an exchange partner under the same filesystem as the live modules.
     backup = Path(tempfile.mkdtemp(prefix=".modules-", dir=control)) / f"modules-{previous}"
     backup.mkdir(mode=0o700)
-    for name in MODULES:
+    for name in modules_for_revision(repo, candidate):
         raw = reference_file(repo, candidate, "scripts/" + name)
         compile(raw, name, "exec")
         file = backup / name

@@ -14,7 +14,8 @@ python3 -m unittest discover -s "$repo/tests" -v
 control="$root/release-controller"
 test ! -e "$control/bin"
 install -d -m 700 "$control/bin" "$HOME/.config/systemd/user"
-for name in release_controller reconcile_release activate_release stage_release; do
+for name in release_controller reconcile_release activate_release stage_release \
+            release_approval_intake approval_evidence release_evidence import_release_artifact; do
   install -m 700 "$repo/scripts/$name.py" "$control/bin/$name.py"
 done
 install -m 600 "$repo/systemd/commandos-release.service" "$HOME/.config/systemd/user/"

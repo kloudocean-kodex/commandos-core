@@ -96,6 +96,25 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(reverted["status"], "updated")
         self.installed("old")
 
+    def test_legacy_upgrade_installs_every_approval_dependency_and_can_reverse(self):
+        from release_controller_attestation import APPROVAL_MODULES, inspect
+        for name in APPROVAL_MODULES:
+            (self.repo / "scripts" / name).write_text("APPROVAL = True\n")
+        self.candidate = self.commit("Add opt-in approval dependencies")
+        self.assertFalse(inspect(self.root, self.repo, self.candidate)["controller_matches_reference"])
+        result = self.maintain()
+        self.assertEqual(result["status"], "updated")
+        for name in APPROVAL_MODULES:
+            self.assertEqual((self.bin / name).read_text(), "APPROVAL = True\n")
+            self.assertFalse((Path(result["backup"]) / name).exists())
+        self.assertTrue(inspect(self.root, self.repo, self.candidate)["controller_matches_reference"])
+        (self.bin / APPROVAL_MODULES[1]).unlink()
+        self.assertFalse(inspect(self.root, self.repo, self.candidate)["controller_matches_reference"])
+        (self.bin / APPROVAL_MODULES[1]).write_text("APPROVAL = True\n")
+        self.assertEqual(m.maintain(self.root, self.repo, self.candidate, self.previous, self.units)["status"], "updated")
+        self.installed("old")
+        self.assertFalse(any((self.bin / name).exists() for name in APPROVAL_MODULES))
+
     def test_failed_service_restores_predecessor_and_restarts_timer(self):
         attempts = 0
 

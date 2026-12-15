@@ -126,12 +126,16 @@ def tick(root):
             return result
         if not desired.exists():
             return {"status": "awaiting-owner-approved-revision"}
-        target = sha(desired.read_text().strip())
-        if old.get("status") == "failed-recovered" and old.get("target") == target:
-            return old
+        # The optional intake shares this lock and timer. Without an owner policy
+        # it performs no network requests and preserves local approval behavior.
+        from release_approval_intake import poll
         previous = installed(root)
         if previous is None:
             raise RuntimeError("No installed runtime; owner recovery required")
+        poll(root, current=previous, controller_state=old)
+        target = sha(desired.read_text().strip())
+        if old.get("status") == "failed-recovered" and old.get("target") == target:
+            return old
         if previous == target:
             ctl("is-active", TIMER)
             return {"status": "already-installed", "target": target}
