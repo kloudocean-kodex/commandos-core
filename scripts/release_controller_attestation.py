@@ -15,6 +15,8 @@ import subprocess
 
 MODULES = ("release_controller.py", "reconcile_release.py",
            "activate_release.py", "stage_release.py")
+APPROVAL_MODULES = ("release_approval_intake.py", "approval_evidence.py",
+                    "release_evidence.py", "import_release_artifact.py")
 MAX_BYTES = 1024 * 1024
 
 
@@ -59,11 +61,17 @@ def reference_file(repo, revision, path):
     return raw
 
 
+def modules_for_revision(repo, revision):
+    """Keep legacy four-module recovery valid; attest all new dependencies."""
+    entry = git_read(repo, "ls-tree", revision, "--", "scripts/release_approval_intake.py")
+    return MODULES + APPROVAL_MODULES if entry else MODULES
+
+
 def inspect(root, repo, revision):
     verify_revision(repo, revision)
     root = Path(root).absolute()
     files = {}
-    for name in MODULES:
+    for name in modules_for_revision(repo, revision):
         expected = reference_file(repo, revision, "scripts/" + name)
         try:
             actual = read_regular(root / "release-controller" / "bin" / name)

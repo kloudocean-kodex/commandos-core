@@ -17,6 +17,42 @@ import private_task_broker as broker
 import private_task_ledger as ledger
 
 
+class HandoffReplayTests(unittest.TestCase):
+    """Exercise the transaction after file verification on every platform."""
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        ledger.initialize(self.db)
+        self.grant = dict(tenant="fixture", employee="worker", operation="knowledge.review",
+                          provider="grok-bot", native_ref="fixture-1", input_sha256="a" * 64,
+                          evidence_sha256="b" * 64, expires_at=200)
+        self.result = "c" * 64
+        self.first = self.close(self.grant, 100, 101)
+
+    def close(self, grant, start, observed):
+        with patch.object(broker.time, "time", side_effect=(start, observed)), ledger.transaction(self.db):
+            return broker.close_verified(self.db, grant, self.result)
+
+    def test_replay_requires_the_original_evidence_even_with_the_same_result(self):
+        with self.assertRaisesRegex(ledger.TaskConflict, "receipt mismatch"):
+            self.close({**self.grant, "evidence_sha256": "d" * 64}, 102, 103)
+        self.assertEqual(self.close(self.grant, 103, 104), {**self.first, "status": "already_completed"})
+        self.assertEqual(self.db.execute("SELECT attempt, state, evidence_sha256 FROM private_task_attempts").fetchall(),
+                         [(1, "completed", self.grant["evidence_sha256"])])
+
+    def test_replay_requires_a_matching_completed_attempt(self):
+        # An older ledger may have a completion without a native evidence binding.
+        self.db.execute("UPDATE private_task_attempts SET evidence_sha256=NULL")
+        with self.assertRaisesRegex(ledger.TaskConflict, "receipt mismatch"):
+            self.close(self.grant, 102, 103)
+
+    def test_replay_observed_at_expiry_is_rejected_after_waiting_for_ledger(self):
+        self.assertEqual(self.close(self.grant, 198, 199)["status"], "already_completed")
+        with self.assertRaisesRegex(ledger.TaskConflict, "grant expired"):
+            self.close(self.grant, 199, 200)
+
+
 @unittest.skipUnless(os.name == "posix", "checks Linux owner-only filesystem controls")
 class BrokerTests(unittest.TestCase):
     def setUp(self):
@@ -129,9 +165,11 @@ class BrokerTests(unittest.TestCase):
         grant.update(expires_at=self.now + 120,
                      evidence_sha256=hashlib.sha256(self.evidence.read_bytes()).hexdigest())
         result_digest = self.body["result_sha256"]
+        attempt = (1, self.now, self.now + 1, "completed", grant["provider"], grant["evidence_sha256"])
         with patch.object(ledger, "submit", return_value="completed-task"), \
              patch.object(ledger, "completed_receipt",
                           return_value=(result_digest, 1, self.now + 1)), \
+             patch.object(ledger, "attempt_history", return_value=[attempt]), \
              patch.object(broker.time, "time", side_effect=(self.now, self.now + 1)):
             result = broker.close_verified(None, grant, result_digest)
         self.assertEqual(result, {"task_id": "completed-task", "status": "already_completed", "attempt": 1})

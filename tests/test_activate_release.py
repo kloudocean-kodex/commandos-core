@@ -111,6 +111,20 @@ class ActivationTests(unittest.TestCase):
         for name in ("archive_inventory.py", "archive_ingest.py", "archive_transfer.py"):
             self.assertEqual((self.runtime / name).read_bytes(), (self.candidate / "runtime" / name).read_bytes())
 
+    def test_final_authorization_failure_after_smoke_does_not_stop_services(self):
+        def reject():
+            self.assertEqual((self.runtime / "installed-commit").read_text(), self.old)
+            raise ValueError("approval expired after preparation")
+        with patch.object(a, "ctl") as ctl, patch.object(a, "probe") as probe, \
+                patch.object(a.subprocess, "run") as smoke:
+            with self.assertRaisesRegex(ValueError, "approval expired"):
+                a.activate(self.root, self.new, authorize=reject)
+            smoke.assert_called_once()
+            ctl.assert_called_once_with("is-active", a.TIMER)
+            probe.assert_not_called()
+        self.assertEqual((self.runtime / "old.txt").read_text(), "known-good")
+        self.assertFalse((self.root / "runtime-backups" / self.old).exists())
+
     def test_installed_runtime_readback_mismatch_rolls_back_before_probe(self):
         actual_hashes = a.runtime_hashes
 

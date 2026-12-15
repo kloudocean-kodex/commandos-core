@@ -101,6 +101,17 @@ class ReleaseCoordinatorTests(unittest.TestCase):
             m.reconcile(self.repo, self.root, self.new)
         self.assertEqual(self.marker.read_text(), self.old)
 
+    def test_final_authorization_callback_reaches_activation(self):
+        (self.root / "releases" / self.new).mkdir(parents=True)
+        authorize = lambda: None
+        self.a.side_effect = None
+        self.a.return_value = {"installed": self.new}
+        # Stop after inspecting the forwarded callback; no fake installation.
+        self.a.side_effect = RuntimeError("isolated activation boundary")
+        with self.assertRaisesRegex(RuntimeError, "activation boundary"):
+            m.reconcile(self.repo, self.root, self.new, authorize=authorize)
+        self.assertIs(self.a.call_args.kwargs["authorize"], authorize)
+
     def test_symbolic_commit(self):
         with self.assertRaises(ValueError):
             m.reconcile(self.repo, self.root, "main")

@@ -27,6 +27,8 @@ class AttestationTests(unittest.TestCase):
             if args[0] == "rev-parse":
                 return self.rev.encode() + b"\n"
             if args[0] == "ls-tree":
+                if args[-1] == "scripts/release_approval_intake.py":
+                    return b""
                 return b"100644 blob x\tscripts/file"
             if args[0] == "show":
                 return args[1].rsplit("/", 1)[-1].encode()
